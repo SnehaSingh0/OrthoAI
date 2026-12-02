@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844">
+  <rect width="390" height="844" fill="#ffffff"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#263746">
+    <text x="24" y="47" font-size="18" font-weight="700">Ortho Assistant</text>
+    <text x="365" y="46" font-size="14" fill="#286d9c" text-anchor="end">History</text>
+    <line x1="0" y1="79" x2="390" y2="79" stroke="#d7e0e7"/>
+    <rect x="24" y="97" width="147" height="45" rx="8" fill="#eef5fa"/>
+    <text x="40" y="125" font-size="14" fill="#286d9c">Gemini · Cloud⌄</text>
+    <rect x="268" y="96" width="98" height="46" rx="8" fill="#ffffff" stroke="#cfdae3"/>
+    <text x="317" y="124" font-size="14" text-anchor="middle">New chat</text>
+
+    <text x="195" y="172" font-size="13" fill="#5b6d7d" text-anchor="middle">Today · Knee pain after running</text>
+    <rect x="80" y="193" width="286" height="97" rx="9" fill="#eef5fa"/>
+    <text x="96" y="219" font-size="13" fill="#286d9c" font-weight="700">You</text>
+    <text x="96" y="247" font-size="16">My knee hurts after running.</text>
+    <text x="96" y="271" font-size="16">What should I do?</text>
+
+    <rect x="24" y="307" width="318" height="219" rx="9" fill="#f6f7f9"/>
+    <text x="40" y="333" font-size="13" fill="#5b6d7d" font-weight="700">Ortho Assistant</text>
+    <text x="40" y="361" font-size="16">I can share general guidance. Did this</text>
+    <text x="40" y="384" font-size="16">start after an injury, and can you put</text>
+    <text x="40" y="407" font-size="16">weight on your leg?</text>
+    <text x="40" y="446" font-size="16">If you have severe pain or cannot bear</text>
+    <text x="40" y="469" font-size="16">weight, seek urgent care.</text>
+    <line x1="40" y1="489" x2="326" y2="489" stroke="#e0e5e9"/>
+    <path d="M48 502h4l6-5v17l-6-5h-4zM61 502q5 3.5 0 7m3-10q8 6.5 0 13" fill="none" stroke="#5b6d7d" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="63" y="512" font-size="12" fill="#5b6d7d">Listen</text>
+    <text x="126" y="512" font-size="12" fill="#286d9c">Sources (2) ›</text>
+
+    <rect x="24" y="540" width="342" height="60" rx="8" fill="#ffffff" stroke="#cfdae3"/>
+    <text x="40" y="565" font-size="15" fill="#5b6d7d">Message Ortho Assistant...</text>
+    <rect x="41" y="575" width="99" height="43" rx="8" fill="#ffffff" stroke="#cfdae3"/>
+    <path d="M61 592v8m-4-4a4 4 0 0 0 8 0m-4 4v4m-3 0h6" fill="none" stroke="#263746" stroke-width="1.5" stroke-linecap="round"/>
+    <text x="77" y="601" font-size="14">Voice</text>
+    <rect x="269" y="575" width="84" height="43" rx="8" fill="#34749f"/>
+    <text x="311" y="601" font-size="14" fill="#ffffff" text-anchor="middle">Send ↑</text>
+    <text x="24" y="638" font-size="12" fill="#5b6d7d">Tap Voice to speak. Review text before sending.</text>
+    <text x="24" y="660" font-size="12" fill="#5b6d7d">AI can make mistakes. Not a medical diagnosis.</text>
+  </g>
+</svg>

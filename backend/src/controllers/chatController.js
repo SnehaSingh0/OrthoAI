@@ -1,0 +1,822 @@
+import { AIProviderError } from '../services/ai/aiProviderError.js'
+import {
+  createLLMProvider,
+  llmProvider,
+} from '../services/ai/llmProvider.js'
+import conversationRepository from '../repositories/conversationRepository.js'
+import {
+  AttachmentProcessingError,
+  processAttachments,
+} from '../services/attachments/attachmentProcessor.js'
+import {
+  classifyMessageIntent,
+  getImmediateReply,
+} from '../services/chatIntent.js'
+import { RAGServiceError } from '../services/rag/ragError.js'
+import { createEmbeddingService } from '../services/rag/embeddingService.js'
+import { createRetrievalService } from '../services/rag/retrievalService.js'
+import { mapSourceReferences } from '../services/rag/sourceReferences.js'
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const ATTACHMENT_ONLY_MESSAGE =
+  'Please review the attached orthopedic information.'
+const MAX_CONTEXT_MESSAGES = 20
+
+function clearUploadedFiles(files) {
+  for (const file of files) {
+    if (Buffer.isBuffer(file?.buffer)) {
+      file.buffer.fill(0)
+    }
+  }
+}
+
+function storedUserMessage(message, attachments) {
+  if (attachments.length === 0) {
+    return message
+  }
+
+  const content = message || ATTACHMENT_ONLY_MESSAGE
+  const filenames = attachments.map((attachment) => attachment.filename)
+  return `${content}\n\nAttached files: ${filenames.join(', ')}`
+}
+
+function writeSse(response, event, data) {
+  response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+}
+
+function getProviderFailureMetadata(error, provider) {
+  const cause = error.cause
+  const status = Number(cause?.status ?? cause?.statusCode)
+  const causeMessage =
+    typeof cause?.message === 'string' ? cause.message.toLowerCase() : ''
+  const upstreamCode =
+    typeof cause?.code === 'string' &&
+    /^[A-Z0-9_]{1,64}$/.test(cause.code)
+      ? cause.code
+      : undefined
+  let upstreamCategory
+
+  if (provider.name === 'gemini' && status === 503) {
+    upstreamCategory = 'service_unavailable'
+  } else if (provider.name === 'gemini' && status === 429) {
+    if (/quota|daily|spend|prepay|resource_exhausted/.test(causeMessage)) {
+      upstreamCategory = 'quota_or_billing_limit'
+    } else if (
+      /rate.?limit|too many requests|requests per|tokens per/.test(causeMessage)
+    ) {
+      upstreamCategory = 'rate_limited'
+    } else {
+      upstreamCategory = 'rate_or_quota_limit'
+    }
+  } else if (provider.name === 'groq' && status === 429) {
+    upstreamCategory =
+      error.code === 'GROQ_QUOTA_EXCEEDED'
+        ? 'quota_exceeded'
+        : 'rate_limited'
+  } else if (provider.name === 'groq' && status >= 500) {
+    upstreamCategory = 'service_unavailable'
+  }
+
+  return {
+    provider: provider.name,
+    errorCode: error.code,
+    ...(Number.isInteger(status) && status > 0
+      ? { upstreamStatus: status }
+      : {}),
+    ...(upstreamCategory ? { upstreamCategory } : {}),
+    ...(upstreamCode ? { upstreamCode } : {}),
+  }
+}
+
+function getProviderRequestFailure(error) {
+  const cause = error.cause
+  const status = Number(cause?.status ?? cause?.statusCode)
+  const causeName = typeof cause?.name === 'string' ? cause.name : ''
+
+  if (status === 408 || status === 504 || /timeout/i.test(causeName)) {
+    return {
+      statusCode: 504,
+      message:
+        'The selected AI provider took too long to respond. Please try again.',
+    }
+  }
+
+  if (status === 401 || status === 403) {
+    return {
+      statusCode: 503,
+      message:
+        'The selected AI provider is not authorized. Check its server configuration.',
+    }
+  }
+
+  if (status === 429) {
+    return {
+      statusCode: 503,
+      message:
+        'The selected AI provider has reached a request or usage limit. Please try again later.',
+    }
+  }
+
+  if (status === 503) {
+    return {
+      statusCode: 503,
+      message:
+        'The selected AI provider is temporarily unavailable. Please try again later.',
+    }
+  }
+
+  if (status === 404) {
+    return {
+      statusCode: 503,
+      message:
+        'The selected AI model is unavailable. Check the backend model configuration.',
+    }
+  }
+
+  return {
+    statusCode: 502,
+    message: 'The selected AI provider could not generate a response. Please try again.',
+  }
+}
+
+function getPublicChatFailure(error, provider) {
+  function groqStatus(status) {
+    return { provider: 'groq', status }
+  }
+
+  if (error instanceof RAGServiceError) {
+    console.error('RAG retrieval failed.')
+    if (
+      provider.name === 'groq' &&
+      error.cause?.code === 'GROQ_EMBEDDING_PROVIDER_NOT_CONFIGURED'
+    ) {
+      return {
+        statusCode: 503,
+        message:
+          'Groq requires RAG_EMBEDDING_PROVIDER to select an existing embedding provider. No provider fallback was used.',
+        providerStatus: groqStatus('temporarily_unavailable'),
+      }
+    }
+    if (error.code === 'RAG_EMBEDDING_PROFILE_UNAVAILABLE') {
+      return {
+        statusCode: 503,
+        message:
+          provider.name === 'ollama'
+            ? 'Local orthopedic retrieval is unavailable because no compatible Ollama embedding profile is indexed. No cloud embedding provider was used.'
+            : provider.name === 'groq'
+              ? 'No compatible knowledge embeddings are indexed for the configured RAG_EMBEDDING_PROVIDER. No provider fallback was used.'
+              : 'No compatible knowledge embeddings are available for the configured provider. Please contact the service operator.',
+        ...(provider.name === 'groq'
+          ? {
+              providerStatus: groqStatus('temporarily_unavailable'),
+            }
+          : {}),
+      }
+    }
+    return {
+      statusCode: 503,
+      message: 'Knowledge retrieval is temporarily unavailable. Please try again later.',
+    }
+  }
+
+  if (error instanceof AttachmentProcessingError) {
+    return {
+      statusCode:
+        error.code === 'ATTACHMENT_TOO_LARGE' ||
+        error.code === 'ATTACHMENT_COUNT_EXCEEDED'
+          ? 413
+          : 400,
+      message: error.message,
+    }
+  }
+
+  if (error instanceof AIProviderError) {
+    if (provider.name === 'groq') {
+      if (error.code === 'GROQ_API_KEY_MISSING') {
+        return {
+          statusCode: 503,
+          message:
+            'Groq is not configured on the backend. Ask the service operator to configure it; OrthoAI will not switch providers automatically.',
+          providerStatus: groqStatus('not_configured'),
+        }
+      }
+      if (error.code === 'GROQ_VISION_UNAVAILABLE') {
+        return { statusCode: 422, message: error.message }
+      }
+      if (error.code === 'GROQ_RATE_LIMITED') {
+        return {
+          statusCode: 503,
+          message: 'Groq is rate-limited. Wait briefly before trying again.',
+          providerStatus: groqStatus('rate_limited'),
+        }
+      }
+      if (error.code === 'GROQ_QUOTA_EXCEEDED') {
+        return {
+          statusCode: 503,
+          message:
+            'The Groq account quota or usage limit has been reached. Check the account limits before retrying.',
+          providerStatus: groqStatus('quota_exceeded'),
+        }
+      }
+      if (error.code === 'GROQ_TIMEOUT') {
+        return {
+          statusCode: 504,
+          message: 'Groq took too long to respond. Please try again.',
+          providerStatus: groqStatus('temporarily_unavailable'),
+        }
+      }
+      if (error.code === 'GROQ_MODEL_UNAVAILABLE') {
+        return {
+          statusCode: 503,
+          message:
+            'The configured Groq model is unavailable. Check GROQ_MODEL against Groq’s current supported models.',
+          providerStatus: groqStatus('temporarily_unavailable'),
+        }
+      }
+      if (error.code === 'GROQ_UNAUTHORIZED') {
+        return {
+          statusCode: 503,
+          message:
+            'Groq did not authorize this request. Check the server-side Groq configuration.',
+          providerStatus: groqStatus('temporarily_unavailable'),
+        }
+      }
+      if (error.code === 'GROQ_TEMPORARILY_UNAVAILABLE') {
+        return {
+          statusCode: 503,
+          message: 'Groq is temporarily unavailable. Please try again later.',
+          providerStatus: groqStatus('temporarily_unavailable'),
+        }
+      }
+      if (error.code === 'GROQ_CONFIGURATION_INVALID') {
+        return {
+          statusCode: 503,
+          message: 'Groq configuration is invalid. Check the backend settings.',
+          providerStatus: groqStatus('temporarily_unavailable'),
+        }
+      }
+      if (error.code === 'GROQ_MODEL_NOT_CONFIGURED') {
+        return {
+          statusCode: 503,
+          message: 'Groq has no model configured on the backend.',
+          providerStatus: groqStatus('temporarily_unavailable'),
+        }
+      }
+      if (
+        ['GROQ_REQUEST_FAILED', 'GROQ_INVALID_RESPONSE'].includes(error.code)
+      ) {
+        console.error(
+          'Chat provider request failed.',
+          getProviderFailureMetadata(error, provider),
+        )
+        return {
+          statusCode: 502,
+          message: 'Groq could not generate a response. Please try again.',
+          providerStatus: groqStatus('temporarily_unavailable'),
+        }
+      }
+    }
+
+    if (error.code === 'OPENAI_API_KEY_MISSING') {
+      return {
+        statusCode: 503,
+        message:
+          'OpenAI is not configured on the backend. Ask the service operator to configure it; OrthoAI will not switch providers automatically.',
+      }
+    }
+
+    if (error.code === 'OPENAI_MODEL_NOT_CONFIGURED') {
+      return {
+        statusCode: 503,
+        message:
+          'OpenAI has no model configured on the backend. Ask the service operator to check its configuration.',
+      }
+    }
+
+    if (
+      provider.name === 'ollama' &&
+      error.code === 'OLLAMA_VISION_UNAVAILABLE'
+    ) {
+      return {
+        statusCode: 422,
+        message:
+          'The configured local model cannot review images. Contact the service operator to choose a vision-capable local model or remove the image.',
+      }
+    }
+
+    if (
+      [
+        'GEMINI_API_KEY_MISSING',
+        'OPENAI_CONFIGURATION_INVALID',
+        'LLM_PROVIDER_UNSUPPORTED',
+        'OLLAMA_CONNECTION_FAILED',
+        'OLLAMA_CONFIGURATION_INVALID',
+        'OLLAMA_MODEL_NOT_CONFIGURED',
+        'OLLAMA_MODEL_NOT_FOUND',
+      ].includes(error.code)
+    ) {
+      console.error('Chat provider is unavailable or not configured.')
+      return {
+        statusCode: 503,
+        message:
+          provider.name === 'ollama'
+            ? 'Ollama is unavailable. Check that the local service is running and its configured model is installed.'
+            : 'OrthoAI is unavailable right now. Please try again later.',
+      }
+    }
+
+    if (error.code === 'OLLAMA_TIMEOUT') {
+      console.error('Chat provider request timed out.')
+      return {
+        statusCode: 504,
+        message:
+          provider.name === 'ollama'
+            ? 'Ollama did not respond in time. Please check the local service and try again.'
+            : 'OrthoAI took too long to respond. Please try again.',
+      }
+    }
+
+    if (
+      [
+        'GEMINI_REQUEST_FAILED',
+        'OPENAI_REQUEST_FAILED',
+        'OLLAMA_REQUEST_FAILED',
+      ].includes(error.code)
+    ) {
+      console.error(
+        'Chat provider request failed.',
+        getProviderFailureMetadata(error, provider),
+      )
+      return getProviderRequestFailure(error)
+    }
+
+    console.error('Chat provider request failed.')
+    return {
+      statusCode: 502,
+      message: 'OrthoAI could not generate a response. Please try again.',
+    }
+  }
+
+  console.error('Unexpected chat request failure.')
+  return {
+    statusCode: 500,
+    message: 'OrthoAI could not process your message. Please try again.',
+  }
+}
+
+function resolveAISelection(body, defaultProvider, providerFactory) {
+  const { aiMode, aiProvider } = body
+  if (aiMode === undefined && aiProvider === undefined) {
+    return { provider: defaultProvider }
+  }
+
+  const mode = typeof aiMode === 'string' ? aiMode.trim().toLowerCase() : ''
+  const requestedProvider =
+    typeof aiProvider === 'string' ? aiProvider.trim().toLowerCase() : ''
+
+  if (mode === 'local') {
+    if (requestedProvider && requestedProvider !== 'ollama') {
+      return { error: 'Local AI must use Ollama.' }
+    }
+    return { provider: providerFactory('ollama') }
+  }
+
+  if (
+    mode === 'cloud' &&
+    ['gemini', 'openai', 'groq'].includes(requestedProvider)
+  ) {
+    return { provider: providerFactory(requestedProvider) }
+  }
+
+  return {
+    error:
+      'Choose Cloud AI with Gemini, OpenAI or Groq, or choose Local AI with Ollama.',
+  }
+}
+
+export function createPostChatMessage(options = {}) {
+  const repository = options.repository ?? conversationRepository
+  const defaultProvider = options.provider ?? llmProvider
+  const providerFactory =
+    options.createProvider ??
+    ((providerName) => createLLMProvider({ providerName }))
+  const retrievalServiceCache = new Map()
+  const recordTiming =
+    options.onTiming ??
+    ((stage, durationMs, providerName = defaultProvider.name) => {
+      console.info('OrthoAI chat timing', {
+        stage,
+        provider: providerName,
+        durationMs: Math.round(durationMs * 10) / 10,
+      })
+    })
+  function getRetrieverForProvider(providerName) {
+    if (options.getRetrieverForProvider) {
+      return options.getRetrieverForProvider(providerName)
+    }
+    if (options.retrieveRelevantChunks) {
+      return options.retrieveRelevantChunks
+    }
+    let service = retrievalServiceCache.get(providerName)
+    if (!service) {
+      service = createRetrievalService({
+        embeddings: createEmbeddingService({ providerName }),
+        onTiming: (stage, durationMs) =>
+          recordTiming(stage, durationMs, providerName),
+      })
+      retrievalServiceCache.set(providerName, service)
+    }
+    return service.retrieveRelevantChunks
+  }
+  const processUploadedAttachments =
+    options.processAttachments ?? processAttachments
+
+  return async function postChatMessage(request, response) {
+    const uploadedFiles = Array.isArray(request.files) ? request.files : []
+    const requestStartedAt = performance.now()
+    const abortController = new AbortController()
+    const abortRequest = () => abortController.abort()
+    const abortOnResponseClose = () => {
+      if (!response.writableEnded) {
+        abortRequest()
+      }
+    }
+    request.on?.('aborted', abortRequest)
+    response.on?.('close', abortOnResponseClose)
+    if (request.aborted || response.destroyed) {
+      abortRequest()
+    }
+    let provider = defaultProvider
+    let streamStarted = false
+
+    try {
+      const { message, guestSessionId, conversationId } = request.body ?? {}
+      const authenticatedUser = request.authenticatedUser
+      const userId = authenticatedUser?.user_id
+      const messageText = typeof message === 'string' ? message.trim() : ''
+
+      if (!messageText && uploadedFiles.length === 0) {
+        return response.status(400).json({
+          error: 'Enter a message or attach a supported file.',
+        })
+      }
+
+      if (
+        authenticatedUser &&
+        (typeof userId !== 'string' || !UUID_PATTERN.test(userId))
+      ) {
+        return response.status(401).json({
+          error: 'Authentication required.',
+        })
+      }
+
+      if (
+        !authenticatedUser &&
+        (typeof guestSessionId !== 'string' ||
+          !UUID_PATTERN.test(guestSessionId))
+      ) {
+        return response.status(400).json({
+          error: 'Guest session ID must be a valid UUID.',
+        })
+      }
+
+      if (
+        conversationId !== undefined &&
+        (typeof conversationId !== 'string' ||
+          !UUID_PATTERN.test(conversationId))
+      ) {
+        return response.status(400).json({
+          error: 'Conversation ID must be a valid UUID.',
+        })
+      }
+
+      const aiSelection = resolveAISelection(
+        request.body ?? {},
+        defaultProvider,
+        providerFactory,
+      )
+      if (aiSelection.error) {
+        return response.status(400).json({ error: aiSelection.error })
+      }
+      provider = aiSelection.provider
+      const retrieveRelevantChunks = getRetrieverForProvider(provider.name)
+
+      const attachments = await processUploadedAttachments(uploadedFiles)
+      if (abortController.signal.aborted) {
+        return
+      }
+      const promptMessage = messageText || ATTACHMENT_ONLY_MESSAGE
+
+      if (typeof provider.validateAttachments === 'function') {
+        await provider.validateAttachments(attachments)
+        if (abortController.signal.aborted) {
+          return
+        }
+      }
+
+      const persistedMessage = storedUserMessage(messageText, attachments)
+      const userPersistenceStartedAt = performance.now()
+      let currentConversationId
+      try {
+        currentConversationId = userId
+          ? await repository.prepareUserMessage({
+              conversationId,
+              userId,
+              message: persistedMessage,
+            })
+          : await repository.prepareGuestMessage({
+              conversationId,
+              guestSessionId,
+              message: persistedMessage,
+            })
+      } finally {
+        recordTiming(
+          'user_message_persistence',
+          performance.now() - userPersistenceStartedAt,
+          provider.name,
+        )
+      }
+      if (abortController.signal.aborted) {
+        return
+      }
+
+      if (!currentConversationId) {
+        return response.status(404).json({
+          error: 'Conversation not found.',
+        })
+      }
+
+      let conversationHistory = []
+      if (conversationId) {
+        const historyStartedAt = performance.now()
+        try {
+          conversationHistory = userId
+            ? await repository.getUserConversationMessages({
+                conversationId: currentConversationId,
+                userId,
+              })
+            : await repository.getGuestConversationMessages({
+                conversationId: currentConversationId,
+                guestSessionId,
+              })
+        } finally {
+          recordTiming(
+            'conversation_history_lookup',
+            performance.now() - historyStartedAt,
+            provider.name,
+          )
+        }
+        if (abortController.signal.aborted) {
+          return
+        }
+
+        if (conversationHistory === null) {
+          return response.status(404).json({
+            error: 'Conversation not found.',
+          })
+        }
+      }
+
+      const recentGenerationHistory =
+        attachments.length > 0
+          ? conversationHistory.slice(0, -1)
+          : conversationHistory
+      const generationHistory = recentGenerationHistory.slice(
+        -MAX_CONTEXT_MESSAGES,
+      )
+      const generateResponse =
+        options.generateResponse
+          ? options.generateResponse
+          : provider.generateResponse
+      const getModelName =
+        options.getModelName
+          ? options.getModelName
+          : provider.getModelName
+      const getProviderName =
+        options.getProviderName
+          ? options.getProviderName
+          : () => provider.name
+      const acceptHeader =
+        typeof request.headers?.accept === 'string'
+          ? request.headers.accept.toLowerCase()
+          : ''
+      const wantsStream = acceptHeader.includes('text/event-stream')
+      const streamResponse =
+        options.streamResponse ?? provider.streamResponse
+      streamStarted = wantsStream && typeof streamResponse === 'function'
+
+      if (streamStarted) {
+        response.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+        response.setHeader('Cache-Control', 'no-cache, no-transform')
+        response.setHeader('Connection', 'keep-alive')
+        response.setHeader('X-Accel-Buffering', 'no')
+        response.flushHeaders?.()
+        writeSse(response, 'start', {
+          conversationId: currentConversationId,
+        })
+      }
+
+      const intentStartedAt = performance.now()
+      const intent = classifyMessageIntent({
+        message: promptMessage,
+        history: conversationHistory,
+        hasAttachments: attachments.length > 0,
+      })
+      recordTiming(
+        'intent_classification',
+        performance.now() - intentStartedAt,
+        provider.name,
+      )
+      const immediateReply = getImmediateReply(intent)
+      let retrievedReferences = []
+      let reply = immediateReply ?? ''
+
+      if (!immediateReply) {
+        if (intent !== 'assessment' && provider.supportsRag) {
+          let results
+          const ragStartedAt = performance.now()
+          try {
+            results = await retrieveRelevantChunks(promptMessage)
+          } catch (error) {
+            if (error instanceof RAGServiceError) {
+              throw error
+            }
+            throw new RAGServiceError(
+              'Knowledge retrieval could not be completed.',
+              'RAG_RETRIEVAL_FAILED',
+              { cause: error },
+            )
+          } finally {
+            recordTiming(
+              'rag_context_preparation',
+              performance.now() - ragStartedAt,
+              provider.name,
+            )
+          }
+          if (abortController.signal.aborted) {
+            return
+          }
+          if (!Array.isArray(results)) {
+            throw new RAGServiceError(
+              'Knowledge retrieval returned an invalid result.',
+              'RAG_RETRIEVAL_FAILED',
+            )
+          }
+          retrievedReferences = results
+        }
+
+        if (streamStarted) {
+          const llmStartedAt = performance.now()
+          try {
+            let firstTokenRecorded = false
+            const stream = streamResponse(
+              promptMessage,
+              generationHistory,
+              retrievedReferences,
+              attachments,
+              { signal: abortController.signal },
+            )
+            for await (const chunk of stream) {
+              if (abortController.signal.aborted) {
+                return
+              }
+              if (typeof chunk !== 'string') {
+                throw new AIProviderError(
+                  'The chat provider returned an invalid stream.',
+                  'LLM_STREAM_INVALID',
+                )
+              }
+              if (!firstTokenRecorded && chunk) {
+                firstTokenRecorded = true
+                recordTiming(
+                  'llm_time_to_first_token',
+                  performance.now() - llmStartedAt,
+                  provider.name,
+                )
+              }
+              reply += chunk
+              if (chunk) {
+                writeSse(response, 'token', { text: chunk })
+              }
+            }
+          } finally {
+            recordTiming(
+              'llm_generation',
+              performance.now() - llmStartedAt,
+              provider.name,
+            )
+          }
+
+          if (abortController.signal.aborted) {
+            return
+          }
+          if (!reply.trim()) {
+            throw new AIProviderError(
+              'The chat provider returned an empty stream.',
+              'LLM_STREAM_INVALID',
+            )
+          }
+          reply = reply.trim()
+        } else {
+          const llmStartedAt = performance.now()
+          try {
+            reply = await generateResponse(
+              promptMessage,
+              generationHistory,
+              retrievedReferences,
+              attachments,
+            )
+          } finally {
+            recordTiming(
+              'llm_generation',
+              performance.now() - llmStartedAt,
+              provider.name,
+            )
+          }
+        }
+      } else if (streamStarted) {
+        writeSse(response, 'token', { text: reply })
+      }
+
+      if (abortController.signal.aborted) {
+        return
+      }
+      const assistantPersistenceStartedAt = performance.now()
+      try {
+        await repository.saveAssistantMessage({
+          conversationId: currentConversationId,
+          message: reply,
+          provider: getProviderName(),
+          modelName: getModelName(),
+          sources: retrievedReferences,
+        })
+      } finally {
+        recordTiming(
+          'assistant_message_persistence',
+          performance.now() - assistantPersistenceStartedAt,
+          provider.name,
+        )
+      }
+      if (abortController.signal.aborted) {
+        return
+      }
+
+      const sources = mapSourceReferences(
+        retrievedReferences.filter(
+          (reference) =>
+            typeof reference?.chunk_id === 'string' && reference.chunk_id,
+        ),
+      )
+      if (streamStarted) {
+        writeSse(response, 'done', {
+          conversationId: currentConversationId,
+          reply,
+          sources,
+        })
+        return response.end()
+      }
+
+      return response.status(200).json({
+        reply,
+        conversationId: currentConversationId,
+        sources,
+      })
+    } catch (error) {
+      if (abortController.signal.aborted) {
+        return
+      }
+      const failure = getPublicChatFailure(error, provider)
+      if (response.headersSent) {
+        if (!response.destroyed && !response.writableEnded) {
+          writeSse(response, 'error', {
+            error: failure.message,
+            ...(failure.providerStatus
+              ? { providerStatus: failure.providerStatus }
+              : {}),
+          })
+          return response.end()
+        }
+        return
+      }
+      return response.status(failure.statusCode).json({
+        error: failure.message,
+        ...(failure.providerStatus
+          ? { providerStatus: failure.providerStatus }
+          : {}),
+      })
+    } finally {
+      request.off?.('aborted', abortRequest)
+      response.off?.('close', abortOnResponseClose)
+      recordTiming(
+        'backend_request_total',
+        performance.now() - requestStartedAt,
+        provider.name,
+      )
+      clearUploadedFiles(uploadedFiles)
+      request.files = []
+    }
+  }
+}
+
+export const postChatMessage = createPostChatMessage()

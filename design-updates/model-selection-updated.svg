@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844">
+  <rect width="390" height="844" fill="#ffffff"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#263746">
+    <rect x="24" y="17" width="82" height="45" rx="8" fill="#ffffff" stroke="#cfdae3"/>
+    <path d="M56 40h-13m0 0 5-5m-5 5 5 5" fill="none" stroke="#263746" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="66" y="45" font-size="15" text-anchor="middle">Chat</text>
+    <text x="119" y="47" font-size="19" font-weight="700">AI models</text>
+    <line x1="0" y1="79" x2="390" y2="79" stroke="#d7e0e7"/>
+
+    <text x="24" y="135" font-size="28" font-weight="700">Choose your AI</text>
+    <text x="24" y="171" font-size="16" fill="#5b6d7d">Use a cloud provider or a model on your</text>
+    <text x="24" y="193" font-size="16" fill="#5b6d7d">device.</text>
+    <text x="24" y="222" font-size="14" fill="#286d9c">Current model: Gemini · Cloud</text>
+
+    <rect x="24" y="251" width="342" height="188" rx="9" fill="#eef5fa" stroke="#34749f" stroke-width="2"/>
+    <text x="46" y="284" font-size="18" font-weight="700">Cloud AI</text>
+    <text x="344" y="283" font-size="13" fill="#286d68" text-anchor="end">✓ Selected</text>
+    <text x="46" y="317" font-size="14" fill="#5b6d7d">Messages are sent to your selected online</text>
+    <text x="46" y="337" font-size="14" fill="#5b6d7d">provider.</text>
+    <rect x="46" y="355" width="100" height="45" rx="8" fill="#ffffff" stroke="#cfdae3"/>
+    <circle cx="61" cy="378" r="5" fill="#34749f"/>
+    <text x="75" y="383" font-size="14">OpenAI</text>
+    <rect x="155" y="355" width="97" height="45" rx="8" fill="#34749f" stroke="#34749f"/>
+    <circle cx="171" cy="378" r="5" fill="#ffffff"/>
+    <circle cx="171" cy="378" r="2.5" fill="#34749f"/>
+    <text x="185" y="383" font-size="14" fill="#ffffff">Gemini</text>
+
+    <rect x="24" y="455" width="342" height="217" rx="9" fill="#ffffff" stroke="#cfdae3"/>
+    <text x="45" y="488" font-size="18" font-weight="700">Local AI</text>
+    <circle cx="344" cy="482" r="7" fill="#ffffff" stroke="#8999a7" stroke-width="1.5"/>
+    <text x="45" y="523" font-size="16">Ollama</text>
+    <rect x="45" y="539" width="96" height="25" rx="12" fill="#fff3e8"/>
+    <circle cx="58" cy="551.5" r="4" fill="#b15b1b"/>
+    <text x="69" y="556" font-size="12" fill="#8a481c">Not running</text>
+    <text x="45" y="589" font-size="14" fill="#5b6d7d">Start Ollama on this device to use a local</text>
+    <text x="45" y="609" font-size="14" fill="#5b6d7d">model. Model selection is unavailable now.</text>
+    <rect x="45" y="625" width="157" height="34" rx="7" fill="#f3f5f7" stroke="#d8e0e6"/>
+    <text x="123.5" y="647" font-size="13" text-anchor="middle" fill="#8794a0">Ollama unavailable</text>
+
+    <rect x="24" y="707" width="342" height="45" rx="8" fill="#34749f"/>
+    <text x="195" y="735" font-size="15" fill="#ffffff" text-anchor="middle" font-weight="700">Use selected model</text>
+    <text x="24" y="780" font-size="14" fill="#5b6d7d">You can change the model from any conversation.</text>
+  </g>
+</svg>

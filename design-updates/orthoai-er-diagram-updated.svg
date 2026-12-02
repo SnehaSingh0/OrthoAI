@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="770" viewBox="0 0 1120 770">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0,0 L10,4 L0,8 Z" fill="#53697a"/>
+    </marker>
+    <style>
+      .box { fill: #fff; stroke: #53697a; stroke-width: 1.5; }
+      .head { fill: #eaf2f8; }
+      .title { font: 700 16px Arial, sans-serif; fill: #263746; }
+      .field { font: 14px Arial, sans-serif; fill: #263746; }
+      .rel { stroke: #53697a; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .note { font: 13px Arial, sans-serif; fill: #526678; }
+    </style>
+  </defs>
+  <rect width="1120" height="770" fill="#ffffff"/>
+  <text x="35" y="42" class="title" font-size="23">OrthoAI - ER Diagram</text>
+  <text x="35" y="66" class="note">Conversations belong to either a registered user or a guest session; assistant answers link to cited chunks.</text>
+
+  <g transform="translate(35 105)">
+    <rect width="260" height="170" rx="6" class="box"/>
+    <path d="M0 6a6 6 0 0 1 6-6h248a6 6 0 0 1 6 6v32H0Z" class="head"/>
+    <text x="14" y="25" class="title">USERS</text>
+    <text x="14" y="62" class="field">PK  user_id</text>
+    <text x="14" y="84" class="field">name</text>
+    <text x="14" y="106" class="field">email</text>
+    <text x="14" y="128" class="field">password_hash</text>
+    <text x="14" y="150" class="field">created_at</text>
+  </g>
+
+  <g transform="translate(395 105)">
+    <rect width="300" height="192" rx="6" class="box"/>
+    <path d="M0 6a6 6 0 0 1 6-6h288a6 6 0 0 1 6 6v32H0Z" class="head"/>
+    <text x="14" y="25" class="title">CONVERSATIONS</text>
+    <text x="14" y="62" class="field">PK  conversation_id</text>
+    <text x="14" y="84" class="field">FK  user_id (nullable)</text>
+    <text x="14" y="106" class="field">title</text>
+    <text x="14" y="128" class="field">guest_session_id (nullable)</text>
+    <text x="14" y="150" class="field">model_provider (selected/default)</text>
+    <text x="14" y="172" class="field">model_name (selected/default)</text>
+    <text x="14" y="194" class="field">created_at</text>
+  </g>
+
+  <g transform="translate(805 105)">
+    <rect width="280" height="214" rx="6" class="box"/>
+    <path d="M0 6a6 6 0 0 1 6-6h268a6 6 0 0 1 6 6v32H0Z" class="head"/>
+    <text x="14" y="25" class="title">MESSAGES</text>
+    <text x="14" y="62" class="field">PK  message_id</text>
+    <text x="14" y="84" class="field">FK  conversation_id</text>
+    <text x="14" y="106" class="field">role (user / assistant)</text>
+    <text x="14" y="128" class="field">message_content</text>
+    <text x="14" y="150" class="field">provider (assistant only)</text>
+    <text x="14" y="172" class="field">model_name (assistant only)</text>
+    <text x="14" y="194" class="field">created_at</text>
+  </g>
+
+  <g transform="translate(35 410)">
+    <rect width="300" height="236" rx="6" class="box"/>
+    <path d="M0 6a6 6 0 0 1 6-6h288a6 6 0 0 1 6 6v32H0Z" class="head"/>
+    <text x="14" y="25" class="title">KNOWLEDGE_DOCUMENTS</text>
+    <text x="14" y="62" class="field">PK  document_id</text>
+    <text x="14" y="84" class="field">document_name</text>
+    <text x="14" y="106" class="field">document_type</text>
+    <text x="14" y="128" class="field">source_url</text>
+    <text x="14" y="150" class="field">publisher</text>
+    <text x="14" y="172" class="field">publication_date</text>
+    <text x="14" y="194" class="field">document_version</text>
+    <text x="14" y="216" class="field">uploaded_at</text>
+  </g>
+
+  <g transform="translate(430 410)">
+    <rect width="310" height="214" rx="6" class="box"/>
+    <path d="M0 6a6 6 0 0 1 6-6h298a6 6 0 0 1 6 6v32H0Z" class="head"/>
+    <text x="14" y="25" class="title">DOCUMENT_CHUNKS</text>
+    <text x="14" y="62" class="field">PK  chunk_id</text>
+    <text x="14" y="84" class="field">FK  document_id</text>
+    <text x="14" y="106" class="field">chunk_index</text>
+    <text x="14" y="128" class="field">page_or_section</text>
+    <text x="14" y="150" class="field">chunk_content</text>
+    <text x="14" y="172" class="field">embedding (pgvector)</text>
+    <text x="14" y="194" class="field">embedding_model</text>
+  </g>
+
+  <g transform="translate(805 410)">
+    <rect width="280" height="170" rx="6" class="box"/>
+    <path d="M0 6a6 6 0 0 1 6-6h268a6 6 0 0 1 6 6v32H0Z" class="head"/>
+    <text x="14" y="25" class="title">MESSAGE_SOURCES</text>
+    <text x="14" y="62" class="field">PK, FK  message_id</text>
+    <text x="14" y="84" class="field">PK, FK  chunk_id</text>
+    <text x="14" y="106" class="field">source_rank</text>
+    <text x="14" y="139" class="note">One answer can cite many chunks.</text>
+    <text x="14" y="157" class="note">Only assistant messages are linked.</text>
+  </g>
+
+  <path d="M295 190H395" class="rel"/>
+  <text x="333" y="178" class="note">1 : many</text>
+  <path d="M695 201H805" class="rel"/>
+  <text x="733" y="189" class="note">1 : many</text>
+  <path d="M335 518H430" class="rel"/>
+  <text x="350" y="505" class="note">1 : many</text>
+  <path d="M945 319V365H945V410" class="rel"/>
+  <text x="956" y="363" class="note">1 : many</text>
+  <path d="M740 493H805" class="rel"/>
+  <text x="751" y="480" class="note">1 : many</text>
+
+  <text x="35" y="704" class="note">Ownership rule: exactly one of user_id or guest_session_id is set. Guest session IDs are temporary identifiers, not USERS rows.</text>
+  <text x="35" y="727" class="note">Later account linking sets user_id and clears guest_session_id; conversation and message IDs remain unchanged.</text>
+  <text x="35" y="750" class="note">Provider and model on MESSAGES capture each assistant response; MESSAGE_SOURCES links it to retrieved chunks.</text>
+</svg>
