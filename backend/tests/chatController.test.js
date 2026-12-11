@@ -8,7 +8,10 @@ import { GeminiServiceError } from '../src/services/ai/geminiService.js'
 import { GroqServiceError } from '../src/services/ai/groqService.js'
 import { OpenAIServiceError } from '../src/services/ai/openaiService.js'
 import { OpenRouterServiceError } from '../src/services/ai/openRouterService.js'
-import { OllamaServiceError } from '../src/services/ai/ollamaService.js'
+import {
+  createOllamaService,
+  OllamaServiceError,
+} from '../src/services/ai/ollamaService.js'
 import { createRetrievalService } from '../src/services/rag/retrievalService.js'
 import { RAGServiceError } from '../src/services/rag/ragError.js'
 import {
@@ -86,6 +89,39 @@ function createRagCallTracker() {
   })
 
   return { calls, retrieveRelevantChunks: retrievalService.retrieveRelevantChunks }
+}
+
+function createOllamaTestService(outputs, requestBodies) {
+  return createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'granite4:3b',
+    timeoutMs: 1000,
+    async fetchImpl(_url, options) {
+      requestBodies.push(JSON.parse(options.body))
+      const output = outputs.shift()
+      const encoder = new TextEncoder()
+      return {
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `${JSON.stringify({
+                  message: { content: output },
+                  done: false,
+                })}\n${JSON.stringify({
+                  message: { content: '' },
+                  done: true,
+                })}\n`,
+              ),
+            )
+            controller.close()
+          },
+        }),
+      }
+    },
+  })
 }
 
 test('rejects oversized messages before persistence or provider generation', async () => {
@@ -1188,6 +1224,143 @@ test('skips retrieval for a longer answer to an ongoing clinical interview quest
   assert.deepEqual(rag.calls, { embedding: 0, vectorSearch: 0 })
 })
 
+test('continues a two-turn Ollama conversation after a numeric severity answer', async () => {
+  const history = []
+  const requestBodies = []
+  const ollama = createOllamaTestService(
+    [
+      'How severe is the pain, from 0 to 10?',
+      'When did the pain start?',
+    ],
+    requestBodies,
+  )
+  const handler = createPostChatMessage({
+    provider: {
+      name: 'ollama',
+      supportsRag: false,
+      getModelName: () => 'granite4:3b',
+      generateResponse: ollama,
+      streamResponse: ollama.streamResponse,
+    },
+    repository: {
+      async prepareGuestMessage({ message }) {
+        history.push({ role: 'user', message_content: message })
+        return conversationId
+      },
+      async getGuestConversationMessages() {
+        return history
+      },
+      async saveAssistantMessage({ message }) {
+        history.push({ role: 'assistant', message_content: message })
+      },
+    },
+  })
+  const firstResponse = createStreamingResponse()
+
+  await handler(
+    {
+      headers: { accept: 'text/event-stream' },
+      body: {
+        message: 'I have pain in my right knee when climbing stairs.',
+        guestSessionId,
+      },
+    },
+    firstResponse,
+  )
+
+  assert.equal(firstResponse.writableEnded, true)
+  assert.match(firstResponse.bodyText, /How severe is the pain, from 0 to 10\?/)
+  const secondResponse = createStreamingResponse()
+
+  await handler(
+    {
+      headers: { accept: 'text/event-stream' },
+      body: {
+        message: '4',
+        guestSessionId,
+        conversationId,
+      },
+    },
+    secondResponse,
+  )
+
+  assert.equal(secondResponse.writableEnded, true)
+  assert.match(secondResponse.bodyText, /When did the pain start\?/)
+  assert.equal(requestBodies.length, 2)
+  assert.match(
+    requestBodies[1].messages.at(-1).content,
+    /Current patient message:\s*4/,
+  )
+  assert.match(requestBodies[1].messages.at(-1).content, /severity: 4/)
+  assert.equal(requestBodies[1].options.num_predict, 256)
+  assert.equal(requestBodies[1].keep_alive, undefined)
+})
+
+test('continues the interview when the preceding severity question lacks a question mark', async () => {
+  const history = [
+    {
+      role: 'user',
+      message_content: 'I have pain in my right knee when climbing stairs.',
+    },
+    {
+      role: 'assistant',
+      message_content: 'How severe is the pain, from 0 to 10',
+    },
+  ]
+  const requestBodies = []
+  const ragCalls = []
+  const ollama = createOllamaTestService(
+    ['When did the pain start?'],
+    requestBodies,
+  )
+  const handler = createPostChatMessage({
+    provider: {
+      name: 'ollama',
+      supportsRag: true,
+      getModelName: () => 'granite4:3b',
+      generateResponse: ollama,
+      streamResponse: ollama.streamResponse,
+    },
+    repository: {
+      async prepareGuestMessage({ message }) {
+        history.push({ role: 'user', message_content: message })
+        return conversationId
+      },
+      async getGuestConversationMessages() {
+        return history
+      },
+      async saveAssistantMessage({ message }) {
+        history.push({ role: 'assistant', message_content: message })
+      },
+    },
+    async retrieveRelevantChunks(query) {
+      ragCalls.push(query)
+      return []
+    },
+  })
+  const response = createStreamingResponse()
+
+  await handler(
+    {
+      headers: { accept: 'text/event-stream' },
+      body: {
+        message: '4',
+        guestSessionId,
+        conversationId,
+      },
+    },
+    response,
+  )
+
+  assert.equal(response.writableEnded, true)
+  assert.match(response.bodyText, /When did the pain start\?/)
+  assert.deepEqual(ragCalls, [])
+  assert.match(
+    requestBodies[0].messages.at(-1).content,
+    /severity: 4/,
+  )
+})
+
 test('keeps an onset-only answer in the interview path without RAG', async () => {
   const rag = createRagCallTracker()
   let generated
@@ -1632,6 +1805,94 @@ test('logs only safe upstream provider error metadata', async () => {
       /The selected AI provider account has reached a usage quota or billing limit/,
     )
     assert.doesNotMatch(JSON.stringify(logs), /private upstream details/)
+  } finally {
+    console.error = originalConsoleError
+  }
+})
+
+test('logs sanitized Ollama diagnostics without request, credential, or upstream text', async () => {
+  const logs = []
+  const originalConsoleError = console.error
+  const proxySecret = 'b'.repeat(64)
+  const promptMarker = 'PRIVATE_USER_PROMPT_MARKER'
+  const upstreamMarker = 'PRIVATE_UPSTREAM_ERROR_MARKER'
+  console.error = (...args) => logs.push(args)
+
+  try {
+    const ollama = createOllamaService({
+      getBaseUrl: () => 'https://test-quick-tunnel.trycloudflare.com',
+      getProxySecret: () => proxySecret,
+      getModelName: () => 'granite4:3b',
+      timeoutMs: 1000,
+      async fetchImpl(_url, options) {
+        assert.equal(options.headers.authorization, `Bearer ${proxySecret}`)
+        return {
+          ok: false,
+          status: 500,
+          async json() {
+            return {
+              error: `${upstreamMarker}: ${promptMarker}; authorization=${proxySecret}`,
+            }
+          },
+        }
+      },
+    })
+    const handler = createPostChatMessage({
+      provider: {
+        name: 'ollama',
+        supportsRag: false,
+        getModelName: () => 'granite4:3b',
+        generateResponse: ollama,
+        streamResponse: ollama.streamResponse,
+      },
+      repository: {
+        async prepareGuestMessage() {
+          return conversationId
+        },
+        async saveAssistantMessage() {
+          assert.fail('Failed Ollama responses must not be persisted.')
+        },
+      },
+    })
+    const response = createStreamingResponse()
+
+    await handler(
+      {
+        headers: { accept: 'text/event-stream' },
+        body: {
+          message: `What causes knee pain? ${promptMarker}`,
+          guestSessionId,
+        },
+      },
+      response,
+    )
+
+    const serializedLogs = JSON.stringify(logs)
+    assert.deepEqual(logs, [
+      [
+        'Chat provider request failed.',
+        {
+          provider: 'ollama',
+          errorCode: 'OLLAMA_REQUEST_FAILED',
+          failureStage: 'response_headers',
+          upstreamCategory: 'service_unavailable',
+          upstreamStatus: 500,
+          streamEndedWithoutCompletion: null,
+        },
+      ],
+    ])
+    assert.doesNotMatch(
+      serializedLogs,
+      new RegExp(
+        `${promptMarker}|${upstreamMarker}|${proxySecret}|authorization|You are OrthoAI`,
+        'i',
+      ),
+    )
+    assert.match(
+      response.bodyText,
+      /The selected AI provider could not generate a response\. Please try again\./,
+    )
+    assert.doesNotMatch(response.bodyText, /PRIVATE_|authorization|Bearer/i)
   } finally {
     console.error = originalConsoleError
   }

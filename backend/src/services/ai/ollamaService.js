@@ -1,9 +1,7 @@
 import { AIProviderError } from './aiProviderError.js'
 import { getConfiguredModelId } from './modelRegistry.js'
-import {
-  buildConversationMessages,
-  buildSystemInstruction,
-} from './conversationFormatter.js'
+import { buildConversationMessages } from './conversationFormatter.js'
+import { OLLAMA_SYSTEM_INSTRUCTION } from './systemInstruction.js'
 import { MAX_OUTPUT_TOKENS } from './generationLimits.js'
 import { getConfiguredOllamaEmbeddingModel } from '../rag/ollamaEmbeddingProvider.js'
 
@@ -17,9 +15,12 @@ const NGROK_FREE_TUNNEL_HOST_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ngrok-free\.dev$/
 
 export class OllamaServiceError extends AIProviderError {
-  constructor(message, code, options) {
+  constructor(message, code, options = {}) {
     super(message, code, options)
     this.name = 'OllamaServiceError'
+    if (options.diagnostics) {
+      this.diagnostics = options.diagnostics
+    }
   }
 }
 
@@ -112,6 +113,58 @@ function isMissingModel(status, message) {
     status === 404 ||
     /model.{0,30}(not found|does not exist)|pull.{0,20}model/i.test(message)
   )
+}
+
+function getOllamaFailureCategory(status, message = '') {
+  if (status === 401 || status === 403) {
+    return 'authentication'
+  }
+  if (isMissingModel(status, message)) {
+    return 'model_unavailable'
+  }
+  if (status === 429) {
+    return /quota|billing|usage limit|credits/i.test(message)
+      ? 'quota_or_billing_limit'
+      : 'rate_limited'
+  }
+  if (status === 408 || status === 504 || /timed?\s*out|timeout/i.test(message)) {
+    return 'timeout'
+  }
+  if (/context.{0,30}(?:length|size|window)|num_ctx/i.test(message)) {
+    return 'context_limit'
+  }
+  if (
+    /out of memory|insufficient memory|resource exhausted|requires?.{0,30}more memory/i.test(
+      message,
+    )
+  ) {
+    return 'resource_exhausted'
+  }
+  if (Number.isInteger(status) && status >= 500) {
+    return 'service_unavailable'
+  }
+  if (Number.isInteger(status) && status >= 400) {
+    return 'request_rejected'
+  }
+  return 'upstream_error'
+}
+
+function createOllamaDiagnostics({
+  stage,
+  upstreamStatus,
+  upstreamCategory,
+  streamEndedWithoutCompletion = null,
+}) {
+  return {
+    stage,
+    ...(Number.isInteger(upstreamStatus) &&
+    upstreamStatus >= 100 &&
+    upstreamStatus <= 599
+      ? { upstreamStatus }
+      : {}),
+    upstreamCategory,
+    streamEndedWithoutCompletion,
+  }
 }
 
 function isConfiguredModelListed(models, configuredModel) {
@@ -404,11 +457,18 @@ export function createOllamaService({
     }
 
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), timeoutMs)
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+    let stage = 'response_headers'
+    let upstreamStatus
 
     try {
       request.options.signal = controller.signal
       const response = await fetchImpl(request.url, request.options)
+      upstreamStatus = response.status
 
       let payload
       try {
@@ -417,22 +477,39 @@ export function createOllamaService({
         throw new OllamaServiceError(
           'Ollama returned an invalid response.',
           'OLLAMA_INVALID_RESPONSE',
-          { cause: error },
+          {
+            cause: error,
+            diagnostics: createOllamaDiagnostics({
+              stage: 'response_headers',
+              upstreamStatus,
+              upstreamCategory: 'malformed_response',
+            }),
+          },
         )
       }
 
       if (!response.ok) {
         const providerMessage =
           typeof payload?.error === 'string' ? payload.error : ''
+        const diagnostics = createOllamaDiagnostics({
+          stage: 'response_headers',
+          upstreamStatus,
+          upstreamCategory: getOllamaFailureCategory(
+            upstreamStatus,
+            providerMessage,
+          ),
+        })
         if (isMissingModel(response.status, providerMessage)) {
           throw new OllamaServiceError(
             'The configured Ollama model is not available locally.',
             'OLLAMA_MODEL_NOT_FOUND',
+            { diagnostics },
           )
         }
         throw new OllamaServiceError(
           'Ollama could not inspect the configured model.',
           'OLLAMA_REQUEST_FAILED',
+          { diagnostics },
         )
       }
 
@@ -450,17 +527,31 @@ export function createOllamaService({
       if (error instanceof AIProviderError) {
         throw error
       }
-      if (controller.signal.aborted || error?.name === 'AbortError') {
+      if (timedOut || controller.signal.aborted || error?.name === 'AbortError') {
         throw new OllamaServiceError(
           'Ollama took too long to respond.',
           'OLLAMA_TIMEOUT',
-          { cause: error },
+          {
+            cause: error,
+            diagnostics: createOllamaDiagnostics({
+              stage,
+              upstreamStatus,
+              upstreamCategory: 'timeout',
+            }),
+          },
         )
       }
       throw new OllamaServiceError(
         'Ollama is unavailable.',
         'OLLAMA_CONNECTION_FAILED',
-        { cause: error },
+        {
+          cause: error,
+          diagnostics: createOllamaDiagnostics({
+            stage,
+            upstreamStatus,
+            upstreamCategory: 'connection_failure',
+          }),
+        },
       )
     } finally {
       clearTimeout(timeout)
@@ -508,7 +599,7 @@ export function createOllamaService({
     const messages = [
       {
         role: 'system',
-        content: buildSystemInstruction(),
+        content: OLLAMA_SYSTEM_INSTRUCTION,
       },
       ...buildConversationMessages(
         message,
@@ -542,11 +633,18 @@ export function createOllamaService({
       },
     )
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), timeoutMs)
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+    let stage = 'response_headers'
+    let upstreamStatus
 
     try {
       request.options.signal = controller.signal
       const response = await fetchImpl(request.url, request.options)
+      upstreamStatus = response.status
 
       let payload
       try {
@@ -555,31 +653,56 @@ export function createOllamaService({
         throw new OllamaServiceError(
           'Ollama returned an invalid response.',
           'OLLAMA_INVALID_RESPONSE',
-          { cause: error },
+          {
+            cause: error,
+            diagnostics: createOllamaDiagnostics({
+              stage: 'response_headers',
+              upstreamStatus,
+              upstreamCategory: 'malformed_response',
+            }),
+          },
         )
       }
 
       if (!response.ok) {
         const providerMessage =
           typeof payload?.error === 'string' ? payload.error : ''
+        const diagnostics = createOllamaDiagnostics({
+          stage: 'response_headers',
+          upstreamStatus,
+          upstreamCategory: getOllamaFailureCategory(
+            upstreamStatus,
+            providerMessage,
+          ),
+        })
         if (isMissingModel(response.status, providerMessage)) {
           throw new OllamaServiceError(
             'The configured Ollama model is not available locally.',
             'OLLAMA_MODEL_NOT_FOUND',
+            { diagnostics },
           )
         }
 
         throw new OllamaServiceError(
           'Ollama could not generate a response.',
           'OLLAMA_REQUEST_FAILED',
+          { diagnostics },
         )
       }
 
+      stage = 'generation'
       const reply = payload?.message?.content
       if (typeof reply !== 'string' || !reply.trim()) {
         throw new OllamaServiceError(
           'Ollama returned an invalid response.',
           'OLLAMA_INVALID_RESPONSE',
+          {
+            diagnostics: createOllamaDiagnostics({
+              stage,
+              upstreamStatus,
+              upstreamCategory: 'empty_response',
+            }),
+          },
         )
       }
 
@@ -588,17 +711,31 @@ export function createOllamaService({
       if (error instanceof AIProviderError) {
         throw error
       }
-      if (controller.signal.aborted || error?.name === 'AbortError') {
+      if (timedOut || controller.signal.aborted || error?.name === 'AbortError') {
         throw new OllamaServiceError(
           'Ollama took too long to respond.',
           'OLLAMA_TIMEOUT',
-          { cause: error },
+          {
+            cause: error,
+            diagnostics: createOllamaDiagnostics({
+              stage,
+              upstreamStatus,
+              upstreamCategory: 'timeout',
+            }),
+          },
         )
       }
       throw new OllamaServiceError(
         'Ollama is unavailable.',
         'OLLAMA_CONNECTION_FAILED',
-        { cause: error },
+        {
+          cause: error,
+          diagnostics: createOllamaDiagnostics({
+            stage,
+            upstreamStatus,
+            upstreamCategory: 'connection_failure',
+          }),
+        },
       )
     } finally {
       clearTimeout(timeout)
@@ -650,7 +787,7 @@ export function createOllamaService({
     const messages = [
       {
         role: 'system',
-        content: buildSystemInstruction(),
+        content: OLLAMA_SYSTEM_INSTRUCTION,
       },
       ...buildConversationMessages(
         message,
@@ -691,13 +828,20 @@ export function createOllamaService({
     } else {
       signal?.addEventListener('abort', abortRequest, { once: true })
     }
-    const timeout = setTimeout(() => controller.abort(), timeoutMs)
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
     let reader
     let completed = false
+    let stage = 'response_headers'
+    let upstreamStatus
 
     try {
       request.options.signal = controller.signal
       const response = await fetchImpl(request.url, request.options)
+      upstreamStatus = response.status
 
       if (!response.ok) {
         let payload
@@ -707,20 +851,37 @@ export function createOllamaService({
           throw new OllamaServiceError(
             'Ollama returned an invalid response.',
             'OLLAMA_INVALID_RESPONSE',
-            { cause: error },
+            {
+              cause: error,
+              diagnostics: createOllamaDiagnostics({
+                stage: 'response_headers',
+                upstreamStatus,
+                upstreamCategory: 'malformed_response',
+              }),
+            },
           )
         }
         const providerMessage =
           typeof payload?.error === 'string' ? payload.error : ''
+        const diagnostics = createOllamaDiagnostics({
+          stage: 'response_headers',
+          upstreamStatus,
+          upstreamCategory: getOllamaFailureCategory(
+            upstreamStatus,
+            providerMessage,
+          ),
+        })
         if (isMissingModel(response.status, providerMessage)) {
           throw new OllamaServiceError(
             'The configured Ollama model is not available locally.',
             'OLLAMA_MODEL_NOT_FOUND',
+            { diagnostics },
           )
         }
         throw new OllamaServiceError(
           'Ollama could not generate a response.',
           'OLLAMA_REQUEST_FAILED',
+          { diagnostics },
         )
       }
 
@@ -728,6 +889,14 @@ export function createOllamaService({
         throw new OllamaServiceError(
           'Ollama returned an invalid response.',
           'OLLAMA_INVALID_RESPONSE',
+          {
+            diagnostics: createOllamaDiagnostics({
+              stage: 'streaming',
+              upstreamStatus,
+              upstreamCategory: 'malformed_response',
+              streamEndedWithoutCompletion: false,
+            }),
+          },
         )
       }
 
@@ -736,8 +905,63 @@ export function createOllamaService({
       let buffer = ''
       let receivedText = false
       let streamDone = false
+      let sawCompletion = false
+
+      const parseRecord = (line, streamEndedWithoutCompletion = null) => {
+        stage = 'ndjson_parsing'
+        let record
+        try {
+          record = JSON.parse(line)
+        } catch (error) {
+          throw new OllamaServiceError(
+            'Ollama returned an invalid response.',
+            'OLLAMA_INVALID_RESPONSE',
+            {
+              cause: error,
+              diagnostics: createOllamaDiagnostics({
+                stage: 'ndjson_parsing',
+                upstreamStatus,
+                upstreamCategory: 'malformed_ndjson',
+                streamEndedWithoutCompletion,
+              }),
+            },
+          )
+        }
+        stage = 'generation'
+        if (typeof record?.error === 'string') {
+          throw new OllamaServiceError(
+            'Ollama could not generate a response.',
+            'OLLAMA_REQUEST_FAILED',
+            {
+              diagnostics: createOllamaDiagnostics({
+                stage: 'generation',
+                upstreamStatus,
+                upstreamCategory: getOllamaFailureCategory(
+                  upstreamStatus,
+                  record.error,
+                ),
+                streamEndedWithoutCompletion: null,
+              }),
+            },
+          )
+        }
+        return record
+      }
+
+      const recordText = (record) => {
+        if (record?.done === true) {
+          sawCompletion = true
+        }
+        const text = record?.message?.content
+        if (typeof text === 'string' && text.length > 0) {
+          receivedText = true
+          return text
+        }
+        return ''
+      }
 
       while (!streamDone) {
+        stage = 'streaming'
         const { done, value } = await reader.read()
         buffer += decoder.decode(value, { stream: !done })
         const lines = buffer.split(/\r?\n/)
@@ -747,25 +971,10 @@ export function createOllamaService({
           if (!line.trim()) {
             continue
           }
-          let record
-          try {
-            record = JSON.parse(line)
-          } catch (error) {
-            throw new OllamaServiceError(
-              'Ollama returned an invalid response.',
-              'OLLAMA_INVALID_RESPONSE',
-              { cause: error },
-            )
-          }
-          if (typeof record?.error === 'string') {
-            throw new OllamaServiceError(
-              'Ollama could not generate a response.',
-              'OLLAMA_REQUEST_FAILED',
-            )
-          }
-          const text = record?.message?.content
-          if (typeof text === 'string' && text.length > 0) {
-            receivedText = true
+          const record = parseRecord(line)
+          const text = recordText(record)
+          stage = 'streaming'
+          if (text) {
             yield text
           }
         }
@@ -776,33 +985,39 @@ export function createOllamaService({
       }
 
       if (buffer.trim()) {
-        let record
-        try {
-          record = JSON.parse(buffer)
-        } catch (error) {
-          throw new OllamaServiceError(
-            'Ollama returned an invalid response.',
-            'OLLAMA_INVALID_RESPONSE',
-            { cause: error },
-          )
-        }
-        if (typeof record?.error === 'string') {
-          throw new OllamaServiceError(
-            'Ollama could not generate a response.',
-            'OLLAMA_REQUEST_FAILED',
-          )
-        }
-        const text = record?.message?.content
-        if (typeof text === 'string' && text.length > 0) {
-          receivedText = true
+        const record = parseRecord(buffer, !sawCompletion)
+        const text = recordText(record)
+        if (text) {
           yield text
         }
       }
 
+      if (!sawCompletion) {
+        throw new OllamaServiceError(
+          'Ollama returned an incomplete response.',
+          'OLLAMA_INVALID_RESPONSE',
+          {
+            diagnostics: createOllamaDiagnostics({
+              stage: 'streaming',
+              upstreamStatus,
+              upstreamCategory: 'incomplete_stream',
+              streamEndedWithoutCompletion: true,
+            }),
+          },
+        )
+      }
       if (!receivedText) {
         throw new OllamaServiceError(
           'Ollama returned an invalid response.',
           'OLLAMA_INVALID_RESPONSE',
+          {
+            diagnostics: createOllamaDiagnostics({
+              stage: 'generation',
+              upstreamStatus,
+              upstreamCategory: 'empty_response',
+              streamEndedWithoutCompletion: false,
+            }),
+          },
         )
       }
       completed = true
@@ -810,17 +1025,36 @@ export function createOllamaService({
       if (error instanceof AIProviderError) {
         throw error
       }
-      if (controller.signal.aborted || error?.name === 'AbortError') {
+      if (signal?.aborted && !timedOut) {
+        throw error
+      }
+      if (timedOut || controller.signal.aborted || error?.name === 'AbortError') {
         throw new OllamaServiceError(
           'Ollama took too long to respond.',
           'OLLAMA_TIMEOUT',
-          { cause: error },
+          {
+            cause: error,
+            diagnostics: createOllamaDiagnostics({
+              stage,
+              upstreamStatus,
+              upstreamCategory: 'timeout',
+              streamEndedWithoutCompletion: null,
+            }),
+          },
         )
       }
       throw new OllamaServiceError(
         'Ollama is unavailable.',
         'OLLAMA_CONNECTION_FAILED',
-        { cause: error },
+        {
+          cause: error,
+          diagnostics: createOllamaDiagnostics({
+            stage,
+            upstreamStatus,
+            upstreamCategory: 'connection_failure',
+            streamEndedWithoutCompletion: null,
+          }),
+        },
       )
     } finally {
       clearTimeout(timeout)

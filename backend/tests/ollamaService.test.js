@@ -6,7 +6,7 @@ import {
   getInstalledOllamaModelNames,
   OllamaServiceError,
 } from '../src/services/ai/ollamaService.js'
-import { ORTHOPEDIC_SYSTEM_INSTRUCTION } from '../src/services/ai/systemInstruction.js'
+import { OLLAMA_SYSTEM_INSTRUCTION } from '../src/services/ai/systemInstruction.js'
 import { MAX_OUTPUT_TOKENS } from '../src/services/ai/generationLimits.js'
 
 const history = [
@@ -18,6 +18,24 @@ const history = [
 const quickTunnelUrl = 'https://test-quick-tunnel.trycloudflare.com'
 const ngrokTunnelUrl = 'https://washer-doorframe-vice.ngrok-free.dev'
 const proxySecret = 'a'.repeat(64)
+
+function createNdjsonResponse(records) {
+  const encoder = new TextEncoder()
+  return {
+    ok: true,
+    status: 200,
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `${records.map((record) => JSON.stringify(record)).join('\n')}\n`,
+          ),
+        )
+        controller.close()
+      },
+    }),
+  }
+}
 
 test('checks local Ollama model availability without exposing model data', async () => {
   let requestUrl
@@ -259,7 +277,7 @@ test('sends local Ollama chat requests with system instructions, history, and re
   assert.equal(body.keep_alive, undefined)
   assert.equal(body.stream, false)
   assert.equal(body.messages[0].role, 'system')
-  assert.equal(body.messages[0].content, ORTHOPEDIC_SYSTEM_INSTRUCTION)
+  assert.equal(body.messages[0].content, OLLAMA_SYSTEM_INSTRUCTION)
   assert.match(body.messages[0].content, /emergency care now/i)
   assert.match(body.messages[0].content, /urgent same-day medical assessment/i)
   assert.match(body.messages[0].content, /in-person examination may/i)
@@ -444,10 +462,271 @@ test('streams local Ollama NDJSON chunks with the same orthopedic context', asyn
   assert.deepEqual(chunks, ['Ask about ', 'the swelling.'])
   assert.equal(body.stream, true)
   assert.equal(body.model, 'test-ortho-model')
-  assert.equal(body.messages[0].content, ORTHOPEDIC_SYSTEM_INSTRUCTION)
+  assert.equal(body.messages[0].content, OLLAMA_SYSTEM_INSTRUCTION)
   assert.match(body.messages.at(-2).content, /Retrieved orthopedic guidance/)
   assert.match(body.messages.at(-1).content, /My knee is swollen\./)
   assert.doesNotMatch(body.messages[0].content, /Retrieved orthopedic guidance/)
+})
+
+test('records sanitized HTTP failure diagnostics without retaining upstream payloads', async () => {
+  const upstreamPayload =
+    'private prompt contents, authorization header, and internal upstream detail'
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    timeoutMs: 1000,
+    async fetchImpl() {
+      return {
+        ok: false,
+        status: 500,
+        async json() {
+          return { error: upstreamPayload }
+        },
+      }
+    },
+  })
+
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of service.streamResponse(
+        'private user prompt',
+      )) {
+        assert.fail('An HTTP error must not yield stream content.')
+      }
+    },
+    (error) => {
+      assert.equal(error.code, 'OLLAMA_REQUEST_FAILED')
+      assert.deepEqual(error.diagnostics, {
+        stage: 'response_headers',
+        upstreamStatus: 500,
+        upstreamCategory: 'service_unavailable',
+        streamEndedWithoutCompletion: null,
+      })
+      assert.doesNotMatch(
+        JSON.stringify(error.diagnostics),
+        /private|authorization/i,
+      )
+      assert.doesNotMatch(error.message, /private|authorization/i)
+      return true
+    },
+  )
+})
+
+test('records a sanitized generation category for Ollama NDJSON error records', async () => {
+  const upstreamError =
+    'model requires more memory; private prompt and secret data must not be logged'
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    timeoutMs: 1000,
+    async fetchImpl() {
+      return createNdjsonResponse([{ error: upstreamError }])
+    },
+  })
+
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of service.streamResponse(
+        'private user prompt',
+      )) {
+        assert.fail('An error record must not yield stream content.')
+      }
+    },
+    (error) => {
+      assert.equal(error.code, 'OLLAMA_REQUEST_FAILED')
+      assert.deepEqual(error.diagnostics, {
+        stage: 'generation',
+        upstreamStatus: 200,
+        upstreamCategory: 'resource_exhausted',
+        streamEndedWithoutCompletion: null,
+      })
+      assert.doesNotMatch(JSON.stringify(error.diagnostics), /private|secret/i)
+      assert.doesNotMatch(error.message, /private|secret/i)
+      return true
+    },
+  )
+})
+
+test('identifies malformed NDJSON without exposing its contents', async () => {
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    timeoutMs: 1000,
+    async fetchImpl() {
+      const encoder = new TextEncoder()
+      return {
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode('{"message":"private malformed prompt marker"\n'),
+            )
+            controller.close()
+          },
+        }),
+      }
+    },
+  })
+
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of service.streamResponse(
+        'private user prompt',
+      )) {
+        assert.fail('Malformed NDJSON must not yield stream content.')
+      }
+    },
+    (error) => {
+      assert.equal(error.code, 'OLLAMA_INVALID_RESPONSE')
+      assert.deepEqual(error.diagnostics, {
+        stage: 'ndjson_parsing',
+        upstreamStatus: 200,
+        upstreamCategory: 'malformed_ndjson',
+        streamEndedWithoutCompletion: null,
+      })
+      assert.doesNotMatch(JSON.stringify(error.diagnostics), /private|prompt/i)
+      return true
+    },
+  )
+})
+
+test('rejects a stream that ends without a valid completion record', async () => {
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    timeoutMs: 1000,
+    async fetchImpl() {
+      return createNdjsonResponse([
+        { message: { content: 'Partial response.' }, done: false },
+      ])
+    },
+  })
+  const chunks = []
+
+  await assert.rejects(
+    async () => {
+      for await (const chunk of service.streamResponse('My knee hurts.')) {
+        chunks.push(chunk)
+      }
+    },
+    (error) => {
+      assert.equal(error.code, 'OLLAMA_INVALID_RESPONSE')
+      assert.deepEqual(error.diagnostics, {
+        stage: 'streaming',
+        upstreamStatus: 200,
+        upstreamCategory: 'incomplete_stream',
+        streamEndedWithoutCompletion: true,
+      })
+      return true
+    },
+  )
+  assert.deepEqual(chunks, ['Partial response.'])
+})
+
+test('keeps an explicit normal stream completion successful', async () => {
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    timeoutMs: 1000,
+    async fetchImpl() {
+      return createNdjsonResponse([
+        { message: { content: 'Complete response.' }, done: false },
+        { message: { content: '' }, done: true },
+      ])
+    },
+  })
+  const chunks = []
+
+  for await (const chunk of service.streamResponse('My knee hurts.')) {
+    chunks.push(chunk)
+  }
+
+  assert.deepEqual(chunks, ['Complete response.'])
+})
+
+test('preserves user cancellation during Ollama streaming', async () => {
+  const externalController = new AbortController()
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    timeoutMs: 1000,
+    async fetchImpl(_url, { signal }) {
+      const encoder = new TextEncoder()
+      return {
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                '{"message":{"content":"Partial response."},"done":false}\n',
+              ),
+            )
+            signal.addEventListener(
+              'abort',
+              () => {
+                const error = new Error('aborted')
+                error.name = 'AbortError'
+                controller.error(error)
+              },
+              { once: true },
+            )
+          },
+        }),
+      }
+    },
+  })
+  const iterator = service
+    .streamResponse('My knee hurts.', [], [], [], {
+      signal: externalController.signal,
+    })
+    [Symbol.asyncIterator]()
+
+  assert.deepEqual(await iterator.next(), {
+    done: false,
+    value: 'Partial response.',
+  })
+  externalController.abort()
+  await assert.rejects(iterator.next(), (error) => error.name === 'AbortError')
+})
+
+test('keeps stream timeouts distinct from upstream request failures', async () => {
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    timeoutMs: 5,
+    fetchImpl(_url, { signal }) {
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener(
+          'abort',
+          () => {
+            const error = new Error('aborted')
+            error.name = 'AbortError'
+            reject(error)
+          },
+          { once: true },
+        )
+      })
+    },
+  })
+
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of service.streamResponse('My knee hurts.')) {
+        assert.fail('A timed-out request must not yield stream content.')
+      }
+    },
+    (error) => {
+      assert.equal(error.code, 'OLLAMA_TIMEOUT')
+      assert.deepEqual(error.diagnostics, {
+        stage: 'response_headers',
+        upstreamCategory: 'timeout',
+        streamEndedWithoutCompletion: null,
+      })
+      return true
+    },
+  )
 })
 
 test('reports Ollama connection failures without exposing internal details', async () => {

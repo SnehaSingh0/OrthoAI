@@ -146,6 +146,71 @@ function getProviderFailureMetadata(error, provider) {
   }
 }
 
+const OLLAMA_FAILURE_STAGES = new Set([
+  'response_headers',
+  'ndjson_parsing',
+  'streaming',
+  'generation',
+  'unknown',
+])
+const OLLAMA_FAILURE_CATEGORIES = new Set([
+  'authentication',
+  'connection_failure',
+  'context_limit',
+  'empty_response',
+  'incomplete_stream',
+  'malformed_ndjson',
+  'malformed_response',
+  'model_unavailable',
+  'quota_or_billing_limit',
+  'rate_limited',
+  'request_rejected',
+  'resource_exhausted',
+  'service_unavailable',
+  'timeout',
+  'upstream_error',
+  'unknown',
+])
+
+function getOllamaFailureMetadata(error, provider) {
+  const diagnostics = error?.diagnostics ?? {}
+  const status = diagnostics.upstreamStatus
+  const errorCode =
+    typeof error?.code === 'string' &&
+    /^OLLAMA_[A-Z0-9_]{1,64}$/.test(error.code)
+      ? error.code
+      : 'OLLAMA_UNKNOWN_ERROR'
+
+  return {
+    provider: provider.name,
+    errorCode,
+    failureStage: OLLAMA_FAILURE_STAGES.has(diagnostics.stage)
+      ? diagnostics.stage
+      : 'unknown',
+    upstreamCategory: OLLAMA_FAILURE_CATEGORIES.has(
+      diagnostics.upstreamCategory,
+    )
+      ? diagnostics.upstreamCategory
+      : 'unknown',
+    ...(Number.isInteger(status) && status >= 100 && status <= 599
+      ? { upstreamStatus: status }
+      : {}),
+    streamEndedWithoutCompletion:
+      typeof diagnostics.streamEndedWithoutCompletion === 'boolean'
+        ? diagnostics.streamEndedWithoutCompletion
+        : null,
+  }
+}
+
+function logProviderFailure(error, provider) {
+  console.error(
+    'Chat provider request failed.',
+    provider.name === 'ollama'
+      ? getOllamaFailureMetadata(error, provider)
+      : getProviderFailureMetadata(error, provider),
+  )
+}
+
 function getProviderRequestFailure(error) {
   const cause = error.cause
   const status = Number(cause?.status ?? cause?.statusCode)
@@ -471,7 +536,14 @@ function getPublicChatFailure(
         'OLLAMA_MODEL_NOT_FOUND',
       ].includes(error.code)
     ) {
-      console.error('Chat provider is unavailable or not configured.')
+      if (provider.name === 'ollama') {
+        console.error(
+          'Chat provider is unavailable or not configured.',
+          getOllamaFailureMetadata(error, provider),
+        )
+      } else {
+        console.error('Chat provider is unavailable or not configured.')
+      }
       return {
         statusCode: 503,
         message:
@@ -488,7 +560,10 @@ function getPublicChatFailure(
     }
 
     if (error.code === 'OLLAMA_TIMEOUT') {
-      console.error('Chat provider request timed out.')
+      console.error(
+        'Chat provider request timed out.',
+        getOllamaFailureMetadata(error, provider),
+      )
       return {
         statusCode: 504,
         message:
@@ -505,14 +580,15 @@ function getPublicChatFailure(
         'OLLAMA_REQUEST_FAILED',
       ].includes(error.code)
     ) {
-      console.error(
-        'Chat provider request failed.',
-        getProviderFailureMetadata(error, provider),
-      )
+      logProviderFailure(error, provider)
       return getProviderRequestFailure(error)
     }
 
-    console.error('Chat provider request failed.')
+    if (provider.name === 'ollama' && error.diagnostics) {
+      logProviderFailure(error, provider)
+    } else {
+      console.error('Chat provider request failed.')
+    }
     return {
       statusCode: 502,
       message: 'OrthoAI could not generate a response. Please try again.',

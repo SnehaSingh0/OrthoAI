@@ -125,6 +125,95 @@ test('routes brief clinical answers to their immediately preceding question', ()
   }
 })
 
+test('classifies short numeric replies only after a recent severity question', () => {
+  const orthopedicComplaint = {
+    role: 'user',
+    message_content: 'I have pain in my right knee when climbing stairs.',
+  }
+  const answers = ['4', '7/10', '3 out of 10']
+
+  for (const answer of answers) {
+    for (const question of [
+      'How severe is the pain, from 0 to 10?',
+      'How severe is the pain, from 0 to 10',
+      'How intense is the pain from 0 to 10',
+      'Rate your pain from 0 to 10',
+      'What is the intensity of your pain?',
+      'How would you rate your pain?',
+      'Rate the severity of your pain',
+      'What is your pain level?',
+      'How bad is the pain?',
+    ]) {
+      assert.equal(
+        classifyMessageIntent({
+          message: answer,
+          history: [
+            orthopedicComplaint,
+            { role: 'assistant', message_content: question },
+          ],
+        }),
+        'assessment',
+        `${question} -> ${answer}`,
+      )
+    }
+  }
+
+  assert.equal(
+    classifyMessageIntent({
+      message: '4',
+      history: [
+        orthopedicComplaint,
+        { role: 'assistant', message_content: 'Can you walk normally?' },
+      ],
+    }),
+    'continue',
+  )
+  assert.equal(classifyMessageIntent({ message: '4' }), 'continue')
+  assert.equal(
+    classifyMessageIntent({
+      message: '4',
+      history: [
+        { role: 'user', message_content: 'I need four tickets.' },
+        { role: 'assistant', message_content: 'How severe is the pain?' },
+      ],
+    }),
+    'continue',
+  )
+  assert.equal(
+    classifyMessageIntent({
+      message: '4',
+      history: [
+        { role: 'user', message_content: 'I have pain in my right knee.' },
+        {
+          role: 'assistant',
+          message_content: 'How would you rate this answer from 0 to 10?',
+        },
+      ],
+    }),
+    'continue',
+  )
+  for (const question of [
+    'Rate this explanation.',
+    'Rate this explanation?',
+    'Score my experience.',
+    'Score my experience?',
+    'How would you rate this answer?',
+    'How would you rate this answer from 0 to 10?',
+  ]) {
+    assert.equal(
+      classifyMessageIntent({
+        message: '4',
+        history: [
+          orthopedicComplaint,
+          { role: 'assistant', message_content: question },
+        ],
+      }),
+      'continue',
+      question,
+    )
+  }
+})
+
 test('keeps interview feedback and clarifications in the active assessment', () => {
   const history = [
     { role: 'user', message_content: 'I have pain in both knees.' },

@@ -6,6 +6,25 @@ const GRATITUDE_PATTERN =
   /^(?:thanks|thank you|thanks a lot|thank you so much|got it|understood)[.!?]*$/i
 const CONTEXTUAL_ACKNOWLEDGEMENT_PATTERN =
   /^(?:yes|yeah|yep|no|nope|ok|okay|sure)[.!?]*$/i
+const SHORT_NUMERIC_ANSWER_PATTERN =
+  /^(\d+(?:\.\d+)?)(?:\s*(?:\/\s*10|out\s+of\s+10))?[.!?]*$/i
+const PAIN_TERM = String.raw`(?:pain|ache\w*|hurt\w*|sore\w*|symptom\w*)`
+const SEVERITY_TERM =
+  String.raw`(?:severity|severe|mild|moderate|intensity|intense|level|score|rating)`
+const OPTIONAL_POSSESSIVE = String.raw`(?:(?:the|your|my)\s+)?`
+export const SEVERITY_QUESTION_PATTERN = new RegExp(
+  [
+    String.raw`\bhow\s+(?:severe|bad|intense)\s+(?:is|are)\s+${OPTIONAL_POSSESSIVE}${PAIN_TERM}\b`,
+    String.raw`\bwhat(?:\s+is|'s)\s+${OPTIONAL_POSSESSIVE}${PAIN_TERM}\s+${SEVERITY_TERM}\b`,
+    String.raw`\bwhat(?:\s+is|'s)\s+${OPTIONAL_POSSESSIVE}${SEVERITY_TERM}\s+of\s+${OPTIONAL_POSSESSIVE}${PAIN_TERM}\b`,
+    String.raw`\b(?:rate|score)\s+${OPTIONAL_POSSESSIVE}${PAIN_TERM}\b`,
+    String.raw`\b(?:rate|score)\s+${OPTIONAL_POSSESSIVE}${SEVERITY_TERM}\s+of\s+${OPTIONAL_POSSESSIVE}${PAIN_TERM}\b`,
+    String.raw`\b(?:would|could|can)\s+you\s+rate\s+${OPTIONAL_POSSESSIVE}${PAIN_TERM}\b`,
+    String.raw`\b(?:is|are)\s+${OPTIONAL_POSSESSIVE}${PAIN_TERM}\s+(?:severe|mild|moderate|intense|bad)\b`,
+    String.raw`\bhow\s+(?:severe|bad|intense)\s+(?:is|are)\s+(?:it|this|that)\b`,
+  ].join('|'),
+  'i',
+)
 const KNOWLEDGE_QUESTION_PATTERN =
   /^(?:what|why|how|when|where|can|could|should|would|is|are|does|do|will)\b|\b(?:cause|causes|symptom|symptoms|sign|signs|treat|treatment|recover|recovery|prevent|prevention|mean)\b/i
 const EXPLICIT_ORTHOPEDIC_KNOWLEDGE_PATTERN =
@@ -47,6 +66,41 @@ function messageText(entry) {
       : ''
 }
 
+export function isQuestionSentence(sentence) {
+  const text = sentence.trim()
+  return (
+    text.endsWith('?') ||
+    SEVERITY_QUESTION_PATTERN.test(text) ||
+    /^(?:can|could|do|does|did|is|are|was|were|have|has|will|would|should|what|when|where|which|who|why|how)\b/i.test(
+      text,
+    ) ||
+    /^(?:tell me|please tell me|could you share|please share)\b/i.test(text)
+  )
+}
+
+export function extractQuestionSentences(message) {
+  if (typeof message !== 'string') {
+    return []
+  }
+  const sentences = message.match(/[^.!?\n]+[.!?]?|\n+/g) ?? []
+  return sentences.map((sentence) => sentence.trim()).filter(isQuestionSentence)
+}
+
+export function isSeverityQuestion(question) {
+  return SEVERITY_QUESTION_PATTERN.test(question)
+}
+
+function getLatestAssistantQuestions(history) {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const entry = history[index]
+    if (entry?.role === 'assistant') {
+      return extractQuestionSentences(messageText(entry))
+    }
+  }
+
+  return []
+}
+
 function hasUserReportedOrthopedicContext(history) {
   return history
     .slice(-20)
@@ -58,14 +112,20 @@ function hasUserReportedOrthopedicContext(history) {
 }
 
 function hasPendingAssistantQuestion(history) {
-  for (let index = history.length - 1; index >= 0; index -= 1) {
-    const entry = history[index]
-    if (entry?.role === 'assistant') {
-      return messageText(entry).includes('?')
-    }
-  }
+  return getLatestAssistantQuestions(history).length > 0
+}
 
-  return false
+function isShortNumericAnswer(text) {
+  const match = text.match(SHORT_NUMERIC_ANSWER_PATTERN)
+  if (!match) {
+    return false
+  }
+  const value = Number(match[1])
+  return Number.isFinite(value) && value >= 0 && value <= 10
+}
+
+function hasPendingSeverityQuestion(history) {
+  return getLatestAssistantQuestions(history).some(isSeverityQuestion)
 }
 
 function isAssessmentFollowUp(text, history) {
@@ -141,6 +201,13 @@ export function classifyMessageIntent({
     CLEARLY_UNRELATED_PATTERN.test(text)
   ) {
     return 'out_of_scope'
+  }
+
+  if (isShortNumericAnswer(text)) {
+    return hasUserReportedOrthopedicContext(history) &&
+      hasPendingSeverityQuestion(history)
+      ? 'assessment'
+      : 'continue'
   }
 
   if (CONTEXTUAL_ACKNOWLEDGEMENT_PATTERN.test(text)) {

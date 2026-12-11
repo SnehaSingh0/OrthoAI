@@ -180,6 +180,11 @@ test('interprets short answers in the preceding question context', () => {
     ['Which side is affected?', 'Both', 'side', 'both'],
     ['Which side is affected?', 'Left', 'side', 'left'],
     ['How severe is it, from 0 to 10?', '3', 'severity', '3'],
+    ['How severe is it, from 0 to 10', '4', 'severity', '4'],
+    ['How intense is the pain from 0 to 10', '7/10', 'severity', '7'],
+    ['Rate your pain from 0 to 10', '3 out of 10', 'severity', '3'],
+    ['How severe is it, from 0 to 10?', '7/10', 'severity', '7'],
+    ['How severe is it, from 0 to 10?', '3 out of 10', 'severity', '3'],
     ['When did it start?', 'Yesterday', 'time_course', 'yesterday'],
     ['Where is it, inside or outside?', 'Inside', 'location', 'inside'],
     ['How long does stiffness last?', 'Few minutes', 'time_course', 'few minutes'],
@@ -201,6 +206,47 @@ test('interprets short answers in the preceding question context', () => {
   ])
   assert.equal(ambiguousYes.answersByTopic.side, undefined)
   assert.equal(ambiguousYes.unknownInformation.length, 1)
+})
+
+test('does not interpret generic rating answers as orthopedic pain severity', () => {
+  const exactNegativeCase = buildClinicalInterviewState([
+    { role: 'user', message_content: 'I have pain in my right knee.' },
+    {
+      role: 'assistant',
+      message_content: 'How would you rate this answer from 0 to 10?',
+    },
+    { role: 'user', message_content: '4' },
+  ])
+  assert.equal(exactNegativeCase.answersByTopic.severity, undefined)
+  assert.equal(exactNegativeCase.answeredTopics.includes('severity'), false)
+  assert.ok(
+    exactNegativeCase.confirmedAnswers.every(
+      ({ topics }) => !topics.includes('severity'),
+    ),
+  )
+
+  for (const question of [
+    'Rate this explanation.',
+    'Rate this explanation?',
+    'Score my experience.',
+    'Score my experience?',
+    'How would you rate this answer?',
+    'How would you rate this answer from 0 to 10?',
+  ]) {
+    const state = buildClinicalInterviewState([
+      { role: 'user', message_content: 'My knee hurts.' },
+      { role: 'assistant', message_content: question },
+      { role: 'user', message_content: '4' },
+    ])
+
+    assert.equal(state.answersByTopic.severity, undefined, question)
+    assert.ok(
+      state.confirmedAnswers.every(
+        ({ topics }) => !topics.includes('severity'),
+      ),
+      question,
+    )
+  }
 })
 
 test('corrections replace earlier answers and explicit negatives stay explicit', () => {

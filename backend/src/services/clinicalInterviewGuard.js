@@ -1,4 +1,10 @@
-import { isInterviewFeedbackMessage } from './chatIntent.js'
+import {
+  extractQuestionSentences,
+  isInterviewFeedbackMessage,
+  isQuestionSentence,
+  isSeverityQuestion,
+  SEVERITY_QUESTION_PATTERN,
+} from './chatIntent.js'
 
 const MAX_ROUTINE_QUESTIONS = 7
 const GREETING_PATTERN =
@@ -58,7 +64,7 @@ const QUESTION_TOPICS = Object.freeze([
   ['time_course', /\b(?:when did|when was|how did it start|how long|how many days|how many weeks|how many months|since when|start(?:ed)?|began|sudden(?:ly)?|gradual(?:ly)?|yesterday|today|minutes?|hours?|days?|weeks?|months?)\b/i],
   ['location', /\b(?:where|which area|exact(?:ly)? where|inside|outside|front|back of|point to|specific spot)\b/i],
   ['side', /\b(?:which side|left|right|both(?: sides| knees?| shoulders?| wrists?| hips?| ankles?| feet)?|bilateral)\b/i],
-  ['severity', /\b(?:severity|severe|mild|moderate|rate|rating|score|out of ten|0\s*[-–]\s*10)\b/i],
+  ['severity', SEVERITY_QUESTION_PATTERN],
   ['swelling', /\b(?:swell\w*|effusion)\b/i],
   ['injury', /\b(?:injur\w*|fall|fell|slip\w*|twist\w*|impact|accident|trauma)\b/i],
   ['numbness', /\b(?:numb\w*|tingl\w*|pins and needles|sensation)\b/i],
@@ -152,23 +158,8 @@ function messageText(entry) {
       : ''
 }
 
-function isQuestionSentence(sentence) {
-  const text = sentence.trim()
-  return (
-    text.endsWith('?') ||
-    /^(?:can|could|do|does|did|is|are|was|were|have|has|will|would|should|what|when|where|which|who|why|how)\b/i.test(
-      text,
-    ) ||
-    /^(?:tell me|please tell me|could you share|please share)\b/i.test(text)
-  )
-}
-
 function extractQuestions(message) {
-  if (typeof message !== 'string') {
-    return []
-  }
-  const sentences = message.match(/[^.!?\n]+[.!?]?|\n+/g) ?? []
-  return sentences.map((sentence) => sentence.trim()).filter(isQuestionSentence)
+  return extractQuestionSentences(message)
 }
 
 export function hasClinicalQuestion(message) {
@@ -269,6 +260,17 @@ function interpretAnswer(answer, question = '') {
   const text = answer.trim()
   if (UNCERTAIN_ANSWER_PATTERN.test(text)) {
     return { value: 'unknown', text }
+  }
+
+  const scaledSeverity = text.match(
+    /^(\d+(?:\.\d+)?)\s*(?:\/\s*10|out\s+of\s+10)[.!?]*$/i,
+  )
+  if (
+    scaledSeverity &&
+    isSeverityQuestion(question) &&
+    Number(scaledSeverity[1]) <= 10
+  ) {
+    return { value: String(Number(scaledSeverity[1])), text }
   }
 
   const isYesNoQuestion =
