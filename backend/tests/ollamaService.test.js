@@ -16,6 +16,7 @@ const history = [
   { role: 'user', message_content: 'No injury, just after a long walk.' },
 ]
 const quickTunnelUrl = 'https://test-quick-tunnel.trycloudflare.com'
+const ngrokTunnelUrl = 'https://washer-doorframe-vice.ngrok-free.dev'
 const proxySecret = 'a'.repeat(64)
 
 test('checks local Ollama model availability without exposing model data', async () => {
@@ -87,6 +88,34 @@ test('reports unavailable Ollama service and rejects unapproved remote URLs', as
     assert.deepEqual(modelNames, ['qwen3:4b', 'granite4:3b'])
   })
 
+  test('uses the proxy secret for valid ngrok free tunnel subdomains', async () => {
+    const tunnelUrls = [
+      ngrokTunnelUrl,
+      'https://api.ngrok-free.dev',
+    ]
+
+    for (const tunnelUrl of tunnelUrls) {
+      const modelNames = await getInstalledOllamaModelNames({
+        getBaseUrl: () => tunnelUrl,
+        getProxySecret: () => proxySecret,
+        async fetchImpl(url, options) {
+          assert.equal(url, `${tunnelUrl}/api/tags`)
+          assert.equal(options.method, 'GET')
+          assert.equal(options.headers.authorization, `Bearer ${proxySecret}`)
+          assert.equal(options.redirect, 'error')
+          return {
+            ok: true,
+            async json() {
+              return { models: [{ name: 'granite4:3b' }] }
+            },
+          }
+        },
+      })
+
+      assert.deepEqual(modelNames, ['granite4:3b'])
+    }
+  })
+
   test('rejects invalid Quick Tunnel URLs and missing remote proxy secrets before fetching', async () => {
     const invalidUrls = [
       'http://test-quick-tunnel.trycloudflare.com',
@@ -97,6 +126,16 @@ test('reports unavailable Ollama service and rejects unapproved remote URLs', as
       'https://test-quick-tunnel.trycloudflare.com?target=other',
       'https://test-quick-tunnel.trycloudflare.com#fragment',
       'https://nested.test-quick-tunnel.trycloudflare.com',
+      'https://ngrok-free.dev',
+      'https://example.ngrok-free.dev.attacker.com',
+      'https://washer-doorframe-vice.ngrok-free.dev.attacker.com',
+      'https://a.b.ngrok-free.dev',
+      'http://washer-doorframe-vice.ngrok-free.dev',
+      'https://user:password@washer-doorframe-vice.ngrok-free.dev',
+      'https://washer-doorframe-vice.ngrok-free.dev:8443',
+      'https://washer-doorframe-vice.ngrok-free.dev/api',
+      'https://washer-doorframe-vice.ngrok-free.dev?target=other',
+      'https://washer-doorframe-vice.ngrok-free.dev#fragment',
     ]
     let fetchCount = 0
 
@@ -117,20 +156,27 @@ test('reports unavailable Ollama service and rejects unapproved remote URLs', as
       )
     }
 
-    const serviceWithoutSecret = createOllamaService({
-      getBaseUrl: () => quickTunnelUrl,
-      getModelName: () => 'test-model',
-      getProxySecret: () => '',
-      async fetchImpl() {
-        fetchCount += 1
-      },
-    })
-    await assert.rejects(
-      serviceWithoutSecret('test question'),
-      (error) =>
-        error instanceof OllamaServiceError &&
-        error.code === 'OLLAMA_CONFIGURATION_INVALID',
-    )
+    for (const secret of [
+      '',
+      'a'.repeat(63),
+      'a'.repeat(65),
+      'g'.repeat(64),
+    ]) {
+      const serviceWithInvalidSecret = createOllamaService({
+        getBaseUrl: () => ngrokTunnelUrl,
+        getModelName: () => 'test-model',
+        getProxySecret: () => secret,
+        async fetchImpl() {
+          fetchCount += 1
+        },
+      })
+      await assert.rejects(
+        serviceWithInvalidSecret('test question'),
+        (error) =>
+          error instanceof OllamaServiceError &&
+          error.code === 'OLLAMA_CONFIGURATION_INVALID',
+      )
+    }
 
     assert.equal(fetchCount, 0)
   })

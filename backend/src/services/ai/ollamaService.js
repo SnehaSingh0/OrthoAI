@@ -12,6 +12,8 @@ const DEFAULT_OLLAMA_TIMEOUT_MS = 120000
 const OLLAMA_PROXY_SECRET_PATTERN = /^[A-Fa-f0-9]{64}$/
 const QUICK_TUNNEL_HOST_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$/
+const NGROK_FREE_TUNNEL_HOST_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ngrok-free\.dev$/
 
 export class OllamaServiceError extends AIProviderError {
   constructor(message, code, options) {
@@ -39,6 +41,7 @@ function getOllamaConnection(baseUrl) {
   const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
   const isLoopback = ['localhost', '127.0.0.1', '::1'].includes(hostname)
   const isQuickTunnel = QUICK_TUNNEL_HOST_PATTERN.test(hostname)
+  const isNgrokFreeTunnel = NGROK_FREE_TUNNEL_HOST_PATTERN.test(hostname)
   const hasCredentials = Boolean(url.username || url.password)
   if (isLoopback) {
     if (!['http:', 'https:'].includes(url.protocol) || hasCredentials) {
@@ -51,7 +54,7 @@ function getOllamaConnection(baseUrl) {
   }
 
   if (
-    !isQuickTunnel ||
+    !(isQuickTunnel || isNgrokFreeTunnel) ||
     url.protocol !== 'https:' ||
     hasCredentials ||
     url.port ||
@@ -61,7 +64,7 @@ function getOllamaConnection(baseUrl) {
     ![url.origin, `${url.origin}/`].includes(baseUrl)
   ) {
     throw new OllamaServiceError(
-      'Ollama must use a loopback URL or an HTTPS Cloudflare Quick Tunnel URL.',
+      'Ollama must use a loopback URL or an HTTPS Cloudflare Quick Tunnel or ngrok free tunnel URL.',
       'OLLAMA_CONFIGURATION_INVALID',
     )
   }
