@@ -37,6 +37,7 @@ import { getConfiguredOpenRouterModel } from '../services/ai/openRouterService.j
 import {
   MAX_CHAT_MESSAGE_CHARACTERS,
   MAX_CONTEXT_HISTORY_CHARACTERS,
+  MAX_OUTPUT_TOKENS,
 } from '../services/ai/generationLimits.js'
 
 const UUID_PATTERN =
@@ -991,6 +992,10 @@ export function createPostChatMessage(options = {}) {
         !forcedAssessment &&
         !episodeTransitionClarification &&
         shouldForceClinicalAssessment(promptMessage, interviewState)
+      const providerGenerationOptions =
+        provider.name === 'ollama' && forceClinicalAssessment
+          ? { maxOutputTokens: MAX_OUTPUT_TOKENS }
+          : undefined
       const needsContinuitySummary =
         interviewState.clinicalComplaint &&
         ((intent === 'assessment' &&
@@ -1080,7 +1085,10 @@ export function createPostChatMessage(options = {}) {
               providerHistory,
               retrievedReferences,
               attachments,
-              { signal: abortController.signal },
+              {
+                signal: abortController.signal,
+                ...(providerGenerationOptions ?? {}),
+              },
             )
             for await (const chunk of stream) {
               if (abortController.signal.aborted) {
@@ -1138,12 +1146,20 @@ export function createPostChatMessage(options = {}) {
         } else {
           const llmStartedAt = performance.now()
           try {
-            reply = await generateResponse(
-              providerMessage,
-              providerHistory,
-              retrievedReferences,
-              attachments,
-            )
+            reply = providerGenerationOptions
+              ? await generateResponse(
+                  providerMessage,
+                  providerHistory,
+                  retrievedReferences,
+                  attachments,
+                  providerGenerationOptions,
+                )
+              : await generateResponse(
+                  providerMessage,
+                  providerHistory,
+                  retrievedReferences,
+                  attachments,
+                )
           } finally {
             recordTiming(
               'llm_generation',

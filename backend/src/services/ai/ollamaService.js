@@ -9,6 +9,7 @@ import { getConfiguredOllamaEmbeddingModel } from '../rag/ollamaEmbeddingProvide
 
 const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434'
 const DEFAULT_OLLAMA_TIMEOUT_MS = 120000
+const DEFAULT_OLLAMA_MAX_OUTPUT_TOKENS = 256
 const OLLAMA_PROXY_SECRET_PATTERN = /^[A-Fa-f0-9]{64}$/
 const QUICK_TUNNEL_HOST_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$/
@@ -124,6 +125,21 @@ function isConfiguredModelListed(models, configuredModel) {
       model?.name === `${configuredName}:latest`
     )
   })
+}
+
+function getOllamaMaxOutputTokens(requestedLimit, configuredLimit) {
+  const limit = requestedLimit ?? configuredLimit
+  if (
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_OUTPUT_TOKENS
+  ) {
+    throw new OllamaServiceError(
+      'Ollama output token configuration is invalid.',
+      'OLLAMA_CONFIGURATION_INVALID',
+    )
+  }
+  return limit
 }
 
 const OLLAMA_MODEL_NAME_PATTERN =
@@ -337,6 +353,10 @@ export function createOllamaService({
     process.env.OLLAMA_TIMEOUT_MS || String(DEFAULT_OLLAMA_TIMEOUT_MS),
     10,
   ),
+  maxOutputTokens = Number(
+    process.env.OLLAMA_MAX_OUTPUT_TOKENS ||
+      String(DEFAULT_OLLAMA_MAX_OUTPUT_TOKENS),
+  ),
 } = {}) {
   const visionCapabilities = new Map()
 
@@ -452,7 +472,7 @@ export function createOllamaService({
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
-    { modelName } = {},
+    { modelName, maxOutputTokens: requestedMaxOutputTokens } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('Ollama message must be a non-empty string.')
@@ -464,6 +484,10 @@ export function createOllamaService({
         'OLLAMA_CONFIGURATION_INVALID',
       )
     }
+    const outputTokenLimit = getOllamaMaxOutputTokens(
+      requestedMaxOutputTokens,
+      maxOutputTokens,
+    )
 
     if (typeof fetchImpl !== 'function') {
       throw new OllamaServiceError(
@@ -512,7 +536,7 @@ export function createOllamaService({
         body: JSON.stringify({
           model: model.trim(),
           messages,
-          options: { num_predict: MAX_OUTPUT_TOKENS },
+          options: { num_predict: outputTokenLimit },
           stream: false,
         }),
       },
@@ -586,7 +610,11 @@ export function createOllamaService({
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
-    { signal, modelName } = {},
+    {
+      signal,
+      modelName,
+      maxOutputTokens: requestedMaxOutputTokens,
+    } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('Ollama message must be a non-empty string.')
@@ -598,6 +626,10 @@ export function createOllamaService({
         'OLLAMA_CONFIGURATION_INVALID',
       )
     }
+    const outputTokenLimit = getOllamaMaxOutputTokens(
+      requestedMaxOutputTokens,
+      maxOutputTokens,
+    )
 
     if (typeof fetchImpl !== 'function') {
       throw new OllamaServiceError(
@@ -647,7 +679,7 @@ export function createOllamaService({
         body: JSON.stringify({
           model: model.trim(),
           messages,
-          options: { num_predict: MAX_OUTPUT_TOKENS },
+          options: { num_predict: outputTokenLimit },
           stream: true,
         }),
       },

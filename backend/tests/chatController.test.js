@@ -14,6 +14,7 @@ import { RAGServiceError } from '../src/services/rag/ragError.js'
 import {
   MAX_CHAT_MESSAGE_CHARACTERS,
   MAX_CONTEXT_HISTORY_CHARACTERS,
+  MAX_OUTPUT_TOKENS,
 } from '../src/services/ai/generationLimits.js'
 
 const guestSessionId = 'c0a80123-4567-489a-9abc-1234567890ab'
@@ -1411,6 +1412,57 @@ test('streams provider output and saves completed response with its retrieved so
       sources: [reference],
     },
   ])
+})
+
+test('retains the shared token budget for forced Ollama clinical assessments', async () => {
+  const history = [
+    { role: 'user', message_content: 'My knee has ached for five days.' },
+    { role: 'assistant', message_content: 'How severe is the pain?' },
+    { role: 'user', message_content: 'It is moderate, about 4 out of 10.' },
+    { role: 'assistant', message_content: 'Can you walk normally?' },
+    {
+      role: 'user',
+      message_content: 'I can walk normally, but stairs make it worse.',
+    },
+  ]
+  let generationOptions
+  const handler = createPostChatMessage({
+    provider: {
+      name: 'ollama',
+      supportsRag: false,
+      getModelName: () => 'granite4:3b',
+      async *streamResponse(_message, _history, _references, _attachments, options) {
+        generationOptions = options
+        yield 'A cautious preliminary assessment.'
+      },
+    },
+    repository: {
+      async prepareGuestMessage() {
+        return conversationId
+      },
+      async getGuestConversationMessages() {
+        return history
+      },
+      async saveAssistantMessage() {},
+    },
+  })
+  const response = createStreamingResponse()
+
+  await handler(
+    {
+      headers: { accept: 'text/event-stream' },
+      body: {
+        message: 'Based on what I told you, what might be causing the pain?',
+        guestSessionId,
+        conversationId,
+      },
+    },
+    response,
+  )
+
+  assert.equal(response.writableEnded, true)
+  assert.equal(generationOptions.maxOutputTokens, MAX_OUTPUT_TOKENS)
+  assert.ok(generationOptions.signal instanceof AbortSignal)
 })
 
 test('sends a safe SSE error and does not persist an incomplete assistant response', async () => {

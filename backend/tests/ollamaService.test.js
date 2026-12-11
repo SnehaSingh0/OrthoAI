@@ -255,7 +255,8 @@ test('sends local Ollama chat requests with system instructions, history, and re
   assert.equal(request.options.headers['content-type'], 'application/json')
   assert.equal(request.options.headers.authorization, undefined)
   assert.equal(body.model, 'test-ortho-model')
-  assert.equal(body.options.num_predict, MAX_OUTPUT_TOKENS)
+  assert.equal(body.options.num_predict, 256)
+  assert.equal(body.keep_alive, undefined)
   assert.equal(body.stream, false)
   assert.equal(body.messages[0].role, 'system')
   assert.equal(body.messages[0].content, ORTHOPEDIC_SYSTEM_INSTRUCTION)
@@ -276,6 +277,34 @@ test('sends local Ollama chat requests with system instructions, history, and re
   assert.equal(body.messages.at(-1).role, 'user')
   assert.match(body.messages.at(-1).content, /No injury, just after a long walk\./)
   assert.doesNotMatch(body.messages[0].content, /Local orthopedic reference context/)
+})
+
+test('uses the Ollama-specific output token limit and permits the assessment budget', async () => {
+  const requestBodies = []
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://localhost:11434',
+    getModelName: () => 'test-ortho-model',
+    maxOutputTokens: 192,
+    async fetchImpl(_url, options) {
+      requestBodies.push(JSON.parse(options.body))
+      return {
+        ok: true,
+        async json() {
+          return { message: { content: 'A response.' } }
+        },
+      }
+    },
+  })
+
+  await service('A routine question.')
+  await service('A forced assessment.', [], [], [], {
+    maxOutputTokens: MAX_OUTPUT_TOKENS,
+  })
+
+  assert.equal(requestBodies[0].options.num_predict, 192)
+  assert.equal(requestBodies[1].options.num_predict, MAX_OUTPUT_TOKENS)
+  assert.equal(requestBodies[0].keep_alive, undefined)
+  assert.equal(requestBodies[1].keep_alive, undefined)
 })
 
 test('sends authenticated remote inspection and chat requests without following redirects', async () => {
@@ -370,6 +399,9 @@ test('preserves incremental NDJSON streaming from a remote Quick Tunnel', async 
   assert.equal(request.url, `${quickTunnelUrl}/api/chat`)
   assert.equal(request.options.headers.authorization, `Bearer ${proxySecret}`)
   assert.equal(request.options.redirect, 'error')
+  const body = JSON.parse(request.options.body)
+  assert.equal(body.options.num_predict, 256)
+  assert.equal(body.keep_alive, undefined)
 })
 
 test('streams local Ollama NDJSON chunks with the same orthopedic context', async () => {
