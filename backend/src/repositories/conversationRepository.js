@@ -38,6 +38,89 @@ function mapMessagesWithSources(rows) {
   return [...messages.values()]
 }
 
+async function getOwnedConversationMessages(
+  database,
+  { conversationId, ownerColumn, ownerId, limit },
+) {
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+    throw new TypeError('Conversation history limit must be a positive integer.')
+  }
+
+  const limited = limit !== undefined
+  const result = await database.query(
+    limited
+      ? `
+          WITH owned_conversation AS (
+            SELECT conversation_id
+            FROM conversations
+            WHERE conversation_id = $1 AND ${ownerColumn} = $2
+          ),
+          recent_messages AS (
+            SELECT
+              m.message_id,
+              m.conversation_id,
+              m.role,
+              m.message_content,
+              m.created_at,
+              m.provider,
+              m.model_name
+            FROM messages m
+            JOIN owned_conversation c
+              ON c.conversation_id = m.conversation_id
+            ORDER BY m.created_at DESC, m.message_id DESC
+            LIMIT $3
+          )
+          SELECT
+            m.message_id,
+            m.role,
+            m.message_content,
+            m.created_at,
+            m.provider,
+            m.model_name,
+            ms.source_rank,
+            kd.title AS source_document_title,
+            kd.source_url,
+            kd.publisher AS source_publisher
+          FROM owned_conversation c
+          LEFT JOIN recent_messages m
+            ON m.conversation_id = c.conversation_id
+          LEFT JOIN message_sources ms ON ms.message_id = m.message_id
+          LEFT JOIN document_chunks dc ON dc.chunk_id = ms.chunk_id
+          LEFT JOIN knowledge_documents kd ON kd.document_id = dc.document_id
+          ORDER BY m.created_at ASC, m.message_id ASC, ms.source_rank ASC
+        `
+      : `
+          SELECT
+            m.message_id,
+            m.role,
+            m.message_content,
+            m.created_at,
+            m.provider,
+            m.model_name,
+            ms.source_rank,
+            kd.title AS source_document_title,
+            kd.source_url,
+            kd.publisher AS source_publisher
+          FROM conversations c
+          LEFT JOIN messages m ON m.conversation_id = c.conversation_id
+          LEFT JOIN message_sources ms ON ms.message_id = m.message_id
+          LEFT JOIN document_chunks dc ON dc.chunk_id = ms.chunk_id
+          LEFT JOIN knowledge_documents kd ON kd.document_id = dc.document_id
+          WHERE c.conversation_id = $1 AND c.${ownerColumn} = $2
+          ORDER BY m.created_at ASC, m.message_id ASC, ms.source_rank ASC
+        `,
+    limited
+      ? [conversationId, ownerId, limit]
+      : [conversationId, ownerId],
+  )
+
+  if (result.rows.length === 0) {
+    return null
+  }
+
+  return mapMessagesWithSources(result.rows)
+}
+
 async function withTransaction(database, operation) {
   const client = await database.connect()
   let transactionStarted = false
@@ -53,13 +136,8 @@ async function withTransaction(database, operation) {
     if (transactionStarted) {
       try {
         await client.query('ROLLBACK')
-      } catch (rollbackError) {
+      } catch {
         console.error('Failed to roll back the conversation transaction.')
-        console.error(
-          rollbackError instanceof Error
-            ? rollbackError.message
-            : String(rollbackError),
-        )
       }
     }
     throw error
@@ -153,68 +231,26 @@ export function createConversationRepository(database = pool) {
       return result.rows
     },
 
-    async getGuestConversationMessages({ conversationId, guestSessionId }) {
-      const result = await database.query(
-        `
-          SELECT
-            m.message_id,
-            m.role,
-            m.message_content,
-            m.created_at,
-            m.provider,
-            m.model_name,
-            ms.source_rank,
-            kd.title AS source_document_title,
-            kd.source_url,
-            kd.publisher AS source_publisher
-          FROM conversations c
-          LEFT JOIN messages m ON m.conversation_id = c.conversation_id
-          LEFT JOIN message_sources ms ON ms.message_id = m.message_id
-          LEFT JOIN document_chunks dc ON dc.chunk_id = ms.chunk_id
-          LEFT JOIN knowledge_documents kd ON kd.document_id = dc.document_id
-          WHERE c.conversation_id = $1 AND c.guest_session_id = $2
-          ORDER BY m.created_at ASC, m.message_id ASC, ms.source_rank ASC
-        `,
-        [conversationId, guestSessionId],
-      )
-
-      if (result.rows.length === 0) {
-        return null
-      }
-
-      return mapMessagesWithSources(result.rows)
+    async getGuestConversationMessages({
+      conversationId,
+      guestSessionId,
+      limit,
+    }) {
+      return getOwnedConversationMessages(database, {
+        conversationId,
+        ownerColumn: 'guest_session_id',
+        ownerId: guestSessionId,
+        limit,
+      })
     },
 
-    async getUserConversationMessages({ conversationId, userId }) {
-      const result = await database.query(
-        `
-          SELECT
-            m.message_id,
-            m.role,
-            m.message_content,
-            m.created_at,
-            m.provider,
-            m.model_name,
-            ms.source_rank,
-            kd.title AS source_document_title,
-            kd.source_url,
-            kd.publisher AS source_publisher
-          FROM conversations c
-          LEFT JOIN messages m ON m.conversation_id = c.conversation_id
-          LEFT JOIN message_sources ms ON ms.message_id = m.message_id
-          LEFT JOIN document_chunks dc ON dc.chunk_id = ms.chunk_id
-          LEFT JOIN knowledge_documents kd ON kd.document_id = dc.document_id
-          WHERE c.conversation_id = $1 AND c.user_id = $2
-          ORDER BY m.created_at ASC, m.message_id ASC, ms.source_rank ASC
-        `,
-        [conversationId, userId],
-      )
-
-      if (result.rows.length === 0) {
-        return null
-      }
-
-      return mapMessagesWithSources(result.rows)
+    async getUserConversationMessages({ conversationId, userId, limit }) {
+      return getOwnedConversationMessages(database, {
+        conversationId,
+        ownerColumn: 'user_id',
+        ownerId: userId,
+        limit,
+      })
     },
 
     async prepareGuestMessage({ conversationId, guestSessionId, message }) {

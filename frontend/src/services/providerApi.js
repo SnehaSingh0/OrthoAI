@@ -8,6 +8,30 @@ const PROVIDER_STATUSES = new Set([
   'rate_limited',
   'quota_exceeded',
 ])
+const PROVIDER_IDS = new Set([
+  'gemini',
+  'openai',
+  'groq',
+  'ollama',
+  'openrouter',
+])
+const MODEL_UNAVAILABLE_REASONS = new Set([
+  'not_configured',
+  'configuration_invalid',
+  'model_not_configured',
+  'model_not_installed',
+  'service_unavailable',
+  'embedding_provider_not_configured',
+  'embedding_profile_unavailable',
+  'catalog_unavailable',
+  'model_unavailable',
+  'disabled',
+])
+const MODEL_PRICING_STATUSES = new Set([
+  'local',
+  'unverified',
+  'verified_zero_cost',
+])
 
 function getProviderReason(reason, available, allowedReasons) {
   if (available) {
@@ -53,6 +77,50 @@ function getCloudProvider(data, name) {
   }
 }
 
+function sanitizeModel(model) {
+  if (
+    typeof model?.id !== 'string' ||
+    !/^[A-Za-z0-9~][A-Za-z0-9._:/~+-]{0,299}$/.test(model.id) ||
+    typeof model?.name !== 'string' ||
+    !model.name.trim() ||
+    model.name.length > 160 ||
+    !PROVIDER_IDS.has(model?.provider) ||
+    typeof model?.modelId !== 'string' ||
+    !/^[A-Za-z0-9~][A-Za-z0-9._:/~+-]{0,255}$/.test(model.modelId) ||
+    !['hosted', 'local'].includes(model?.hosting) ||
+    !Array.isArray(model?.capabilities) ||
+    typeof model?.supportsStreaming !== 'boolean' ||
+    typeof model?.enabled !== 'boolean' ||
+    typeof model?.available !== 'boolean' ||
+    (model?.reason !== null &&
+      !MODEL_UNAVAILABLE_REASONS.has(model?.reason)) ||
+    !MODEL_PRICING_STATUSES.has(model?.pricing?.status)
+  ) {
+    return null
+  }
+
+  const capabilities = model.capabilities.filter((capability) =>
+    ['text', 'image'].includes(capability),
+  )
+  if (capabilities.length === 0) {
+    return null
+  }
+
+  return {
+    id: model.id,
+    name: model.name.replace(/[\u0000-\u001f\u007f]/g, '').trim(),
+    provider: model.provider,
+    modelId: model.modelId,
+    hosting: model.hosting,
+    capabilities,
+    supportsStreaming: model.supportsStreaming,
+    enabled: model.enabled,
+    available: model.available,
+    reason: model.reason,
+    pricing: { status: model.pricing.status },
+  }
+}
+
 export function createProviderApi({
   baseUrl = apiBaseUrl,
   fetchRequest = fetch,
@@ -79,41 +147,45 @@ export function createProviderApi({
 
       const data = await response.json().catch(() => null)
       if (
-        !['gemini', 'openai', 'groq', 'ollama'].includes(
-          data?.configuredProvider,
-        )
+        !PROVIDER_IDS.has(data?.configuredProvider)
       ) {
         throw new Error('Provider configuration could not be checked.')
+      }
+
+      const providers = {
+        gemini: getCloudProvider(data, 'gemini'),
+        openai: getCloudProvider(data, 'openai'),
+        groq: getCloudProvider(data, 'groq'),
+        ollama: {
+          available: data.providers?.ollama?.available === true,
+          reason: getProviderReason(
+            data.providers?.ollama?.reason,
+            data.providers?.ollama?.available === true,
+            new Set([
+              'configuration_invalid',
+              'model_not_configured',
+              'model_not_installed',
+              'service_unavailable',
+            ]),
+          ),
+          status: getProviderStatus(
+            data.providers?.ollama?.status,
+            data.providers?.ollama?.available === true,
+            data.providers?.ollama?.reason,
+          ),
+          embeddingProfileAvailable:
+            data.providers?.ollama?.embeddingProfileAvailable === true,
+        },
+        openrouter: getCloudProvider(data, 'openrouter'),
       }
 
       return {
         configuredProvider: data.configuredProvider,
         supportsRequestSelection: data.supportsRequestSelection === true,
-        providers: {
-          gemini: getCloudProvider(data, 'gemini'),
-          openai: getCloudProvider(data, 'openai'),
-          groq: getCloudProvider(data, 'groq'),
-          ollama: {
-            available: data.providers?.ollama?.available === true,
-            reason: getProviderReason(
-              data.providers?.ollama?.reason,
-              data.providers?.ollama?.available === true,
-              new Set([
-                'configuration_invalid',
-                'model_not_configured',
-                'model_not_installed',
-                'service_unavailable',
-              ]),
-            ),
-            status: getProviderStatus(
-              data.providers?.ollama?.status,
-              data.providers?.ollama?.available === true,
-              data.providers?.ollama?.reason,
-            ),
-            embeddingProfileAvailable:
-              data.providers?.ollama?.embeddingProfileAvailable === true,
-          },
-        },
+        providers,
+        models: Array.isArray(data.models)
+          ? data.models.map(sanitizeModel).filter(Boolean)
+          : [],
       }
     },
   }
@@ -121,9 +193,7 @@ export function createProviderApi({
 
 export function sanitizeRuntimeProviderStatus(providerStatus) {
   if (
-    !['gemini', 'openai', 'groq', 'ollama'].includes(
-      providerStatus?.provider,
-    ) ||
+    !PROVIDER_IDS.has(providerStatus?.provider) ||
     !PROVIDER_STATUSES.has(providerStatus?.status)
   ) {
     return null

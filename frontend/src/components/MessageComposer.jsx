@@ -11,6 +11,11 @@ import {
   validateAttachmentSelection,
 } from '../services/attachmentPolicy.js'
 import { getPrivacyDisclosure } from '../services/privacyDisclosure.js'
+import {
+  acquireSubmissionLock,
+  releaseSubmissionLock,
+  sendMessageWithAcceptance,
+} from '../services/messageSubmission.js'
 
 function PaperclipIcon() {
   return (
@@ -137,10 +142,27 @@ function MessageComposer({
     setAttachmentError('')
   }
 
+  function clearSubmittedAttachments(submittedAttachments) {
+    for (const attachment of submittedAttachments) {
+      if (attachment.previewUrl) {
+        URL.revokeObjectURL(attachment.previewUrl)
+      }
+    }
+    setAttachments((current) =>
+      current.filter(
+        (attachment) =>
+          !submittedAttachments.some(
+            (submitted) => submitted.id === attachment.id,
+          ),
+      ),
+    )
+    setAttachmentError('')
+  }
+
   function handleSubmit(event) {
     event.preventDefault()
 
-    if (isSubmitting || isSubmissionLocked || submitLockRef.current) {
+    if (isSubmitting || isSubmissionLocked) {
       return
     }
 
@@ -156,35 +178,36 @@ function MessageComposer({
       return
     }
 
-    submitLockRef.current = true
+    if (!acquireSubmissionLock(submitLockRef)) {
+      return
+    }
+
     setIsSubmissionLocked(true)
     void submitMessage(trimmedMessage)
   }
 
   async function submitMessage(trimmedMessage) {
+    const submittedAttachments = attachments
+    let accepted = false
     try {
-      const succeeded = await onSendMessage(
-        trimmedMessage,
-        attachments.map((attachment) => attachment.file),
-      )
-      if (succeeded === false) {
-        return
-      }
-
-      setMessage('')
-      for (const attachment of attachments) {
-        if (attachment.previewUrl) {
-          URL.revokeObjectURL(attachment.previewUrl)
-        }
-      }
-      setAttachments([])
-      setAttachmentError('')
+      await sendMessageWithAcceptance({
+        onSendMessage,
+        message: trimmedMessage,
+        attachments: submittedAttachments.map((attachment) => attachment.file),
+        onAccepted() {
+          accepted = true
+          setMessage('')
+          clearSubmittedAttachments(submittedAttachments)
+        },
+      })
     } catch {
       setAttachmentError(
-        'The message could not be sent. Your text and selected files are still here; please try again.',
+        accepted
+          ? 'Your message was received, but OrthoAI could not finish the response. You can try again with a new message.'
+          : 'The message could not be sent. Your text and selected files are still here; please try again.',
       )
     } finally {
-      submitLockRef.current = false
+      releaseSubmissionLock(submitLockRef)
       setIsSubmissionLocked(false)
     }
   }
@@ -262,6 +285,7 @@ function MessageComposer({
 
   const isVoiceInputActive = voiceSessionState !== 'idle'
   const isStopping = voiceSessionState === 'stopping'
+  const isBusy = isSubmitting || isSubmissionLocked
   const voiceStatus =
     voiceSessionState === 'listening'
       ? 'Listening… pauses will not stop dictation. Nothing is sent automatically.'
@@ -286,7 +310,7 @@ function MessageComposer({
         <textarea
           aria-label="Your message"
           autoComplete="off"
-          disabled={isSubmitting}
+          disabled={isBusy}
           readOnly={isVoiceInputActive}
           onChange={(event) => {
             setMessage(event.target.value)
@@ -303,7 +327,6 @@ function MessageComposer({
               event.currentTarget.form?.requestSubmit()
             }
           }}
-          placeholder="Ask about bones, joints, pain, or recovery"
           rows={1}
           value={displayedMessage}
         />
@@ -329,7 +352,7 @@ function MessageComposer({
               <button
                 aria-label={`Remove ${attachment.file.name}`}
                 className="composer__button--quiet"
-                disabled={isSubmitting}
+                disabled={isBusy}
                 onClick={() => handleRemoveAttachment(attachment.id)}
                 type="button"
               >
@@ -349,7 +372,7 @@ function MessageComposer({
           <button
             aria-label="Attach orthopedic files"
             className="composer__action"
-            disabled={isSubmitting || attachments.length >= 4}
+            disabled={isBusy || attachments.length >= 4}
             onClick={() => attachmentInputRef.current?.click()}
             type="button"
           >
@@ -360,7 +383,7 @@ function MessageComposer({
             accept=".pdf,.docx,.txt,.jpg,.jpeg,.png"
             aria-label="Attach PDF, DOCX, TXT, JPG, JPEG, or PNG files"
             className="composer__file-input"
-            disabled={isSubmitting || attachments.length >= 4}
+            disabled={isBusy || attachments.length >= 4}
             id="chat-attachments"
             multiple
             onChange={handleAttachmentSelection}
@@ -379,7 +402,7 @@ function MessageComposer({
             className={`composer__action${
               isVoiceInputActive ? ' composer__action--recording' : ''
             }`}
-            disabled={isSubmitting || !isVoiceInputSupported || isStopping}
+            disabled={isBusy || !isVoiceInputSupported || isStopping}
             onClick={isVoiceInputActive ? handleStopRecording : handleStartRecording}
             type="button"
           >

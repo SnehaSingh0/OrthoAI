@@ -2,9 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   createGeminiService,
+  getConfiguredGeminiTimeoutMs,
+  getConfiguredGeminiThinkingLevel,
   GeminiServiceError,
   ORTHOPEDIC_SYSTEM_INSTRUCTION,
 } from '../src/services/ai/geminiService.js'
+import { MAX_OUTPUT_TOKENS } from '../src/services/ai/generationLimits.js'
 
 const history = [
   { role: 'user', message_content: 'My left knee has been sore since yesterday.' },
@@ -17,6 +20,7 @@ function createService({ responseText = '  Rest and monitor it.  ' } = {}) {
   const service = createGeminiService({
     getApiKey: () => 'test-api-key',
     getModelName: () => 'test-gemini-model',
+    getThinkingLevel: () => undefined,
     createClient(apiKey) {
       assert.equal(apiKey, 'test-api-key')
       return {
@@ -41,6 +45,7 @@ function createStreamingService(options = {}) {
   const service = createGeminiService({
     getApiKey: () => 'test-api-key',
     getModelName: () => 'test-gemini-model',
+    getThinkingLevel: () => undefined,
     ...options,
     createClient(_apiKey, inputOptions) {
       clientOptions = inputOptions
@@ -62,12 +67,15 @@ function createStreamingService(options = {}) {
   }
 }
 
-function makeHttpResponse(status, headers = {}) {
+function makeHttpResponse(status, headers = {}, errorPayload) {
   return {
     status,
     ok: status >= 200 && status < 300,
     headers: new Headers(headers),
     body: { async cancel() {} },
+    clone() {
+      return { async json() { return errorPayload } }
+    },
   }
 }
 
@@ -80,7 +88,10 @@ test('sends chronological owner-scoped conversation history to Gemini', async ()
   assert.deepEqual(getRequest().contents, [
     { role: 'user', parts: [{ text: history[0].message_content }] },
     { role: 'model', parts: [{ text: history[1].message_content }] },
-    { role: 'user', parts: [{ text: history[2].message_content }] },
+    {
+      role: 'user',
+      parts: [{ text: `Current patient message:\n${history[2].message_content}` }],
+    },
   ])
 })
 
@@ -117,9 +128,84 @@ test('streams Gemini text chunks using the same model, history, and safety instr
   assert.deepEqual(request.contents, [
     { role: 'user', parts: [{ text: history[0].message_content }] },
     { role: 'model', parts: [{ text: history[1].message_content }] },
-    { role: 'user', parts: [{ text: history[2].message_content }] },
+    {
+      role: 'user',
+      parts: [{ text: `Current patient message:\n${history[2].message_content}` }],
+    },
   ])
   assert.equal(request.config.systemInstruction, ORTHOPEDIC_SYSTEM_INSTRUCTION)
+  assert.equal(request.config.maxOutputTokens, MAX_OUTPUT_TOKENS)
+  assert.equal(request.config.thinkingConfig, undefined)
+})
+
+test('resolves supported Gemini thinking levels and preserves the model default when unset', () => {
+  assert.equal(getConfiguredGeminiThinkingLevel({}), undefined)
+  assert.equal(
+    getConfiguredGeminiThinkingLevel({ GEMINI_THINKING_LEVEL: '  ' }),
+    undefined,
+  )
+
+  for (const thinkingLevel of ['low', 'medium', 'high']) {
+    assert.equal(
+      getConfiguredGeminiThinkingLevel({
+        GEMINI_THINKING_LEVEL: thinkingLevel,
+      }),
+      thinkingLevel,
+    )
+  }
+})
+
+test('uses a bounded default Gemini timeout and validates configured timeouts', () => {
+  assert.equal(getConfiguredGeminiTimeoutMs({}), 60000)
+  assert.equal(
+    getConfiguredGeminiTimeoutMs({ GEMINI_TIMEOUT_MS: '45000' }),
+    45000,
+  )
+  assert.throws(
+    () => getConfiguredGeminiTimeoutMs({ GEMINI_TIMEOUT_MS: 'not-a-number' }),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_TIMEOUT_INVALID',
+  )
+})
+
+test('rejects unsupported Gemini thinking levels without exposing the configured value', () => {
+  assert.throws(
+    () =>
+      getConfiguredGeminiThinkingLevel({
+        GEMINI_THINKING_LEVEL: 'unsupported-secret-value',
+      }),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_THINKING_LEVEL_INVALID' &&
+      !error.message.includes('unsupported-secret-value'),
+  )
+})
+
+test('passes the configured Gemini thinking level through the streaming request', async () => {
+  let request
+  const service = createGeminiService({
+    getApiKey: () => 'test-api-key',
+    getModelName: () => 'test-gemini-model',
+    getThinkingLevel: () => 'low',
+    createClient() {
+      return {
+        models: {
+          async generateContentStream(input) {
+            request = input
+            return (async function* () {
+              yield { text: 'A response.' }
+            })()
+          },
+        },
+      }
+    },
+  })
+
+  for await (const _chunk of service.streamResponse('What is knee pain?')) {
+  }
+
+  assert.deepEqual(request.config.thinkingConfig, { thinkingLevel: 'low' })
 })
 
 test('forwards cancellation through the Gemini SDK fetch implementation', async () => {
@@ -192,11 +278,16 @@ test('retries one Gemini 503 and respects a short Retry-After header', async () 
   assert.deepEqual(delays, [1000])
   assert.deepEqual(retries, [{ status: 503, attempt: 1, delayMs: 1000 }])
   assert.equal(httpOptions.retryOptions.attempts, 1)
+  assert.equal(httpOptions.timeout, 60000)
 })
 
 test('retries 429 only when a short Retry-After is supplied', async () => {
   const responses = [
-    makeHttpResponse(429, { 'retry-after-ms': '100' }),
+    makeHttpResponse(
+      429,
+      { 'retry-after-ms': '100' },
+      { error: { status: 'RESOURCE_EXHAUSTED', message: 'Rate limit exceeded' } },
+    ),
     makeHttpResponse(200),
   ]
   const delays = []
@@ -218,6 +309,31 @@ test('retries 429 only when a short Retry-After is supplied', async () => {
   assert.equal(response.status, 200)
   assert.equal(fetchCalls, 2)
   assert.deepEqual(delays, [100])
+})
+
+test('does not retry Gemini quota errors even when Retry-After is short', async () => {
+  const quotaResponse = makeHttpResponse(
+    429,
+    { 'retry-after-ms': '100' },
+    { error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded' } },
+  )
+  let fetchCalls = 0
+  const { service, getClientOptions } = createStreamingService({
+    fetchImpl: async () => {
+      fetchCalls += 1
+      return quotaResponse
+    },
+    sleep: async () => assert.fail('Quota errors must not be retried.'),
+  })
+
+  for await (const _chunk of service.streamResponse('My knee hurts.')) {
+  }
+  const response = await getClientOptions().httpOptions.fetch(
+    'https://example.test',
+  )
+
+  assert.equal(response.status, 429)
+  assert.equal(fetchCalls, 1)
 })
 
 test('does not retry 429 without Retry-After or errors with an excessive delay', async () => {
@@ -351,7 +467,7 @@ test('reports model and prompt-size metrics without logging prompt content', asy
   assert.doesNotMatch(JSON.stringify(metrics), /What could cause it|short reference excerpt/)
 })
 
-test('separates retrieved reference context from prior user and assistant turns', async () => {
+test('keeps retrieved references separate from the current patient turn', async () => {
   const { service, getRequest } = createService()
   const reference = {
     document_title: 'Knee care guide',
@@ -368,15 +484,24 @@ test('separates retrieved reference context from prior user and assistant turns'
     { role: 'user', parts: [{ text: history[0].message_content }] },
     { role: 'model', parts: [{ text: history[1].message_content }] },
   ])
-  assert.equal(contents.length, 3)
+  assert.equal(contents.length, 4)
   assert.equal(contents[2].role, 'user')
-  assert.match(contents[2].parts[0].text, /Retrieved reference material follows/)
-  assert.match(contents[2].parts[0].text, /Title: Knee care guide/)
-  assert.match(contents[2].parts[0].text, /Filename: knee-guide\.pdf/)
-  assert.match(contents[2].parts[0].text, /Source: https:\/\/example\.org/)
-  assert.match(contents[2].parts[0].text, /Page or section: Page 2/)
-  assert.match(contents[2].parts[0].text, /Latest user message:\nNo injury, just after a long walk\./)
-  assert.match(getRequest().config.systemInstruction, /untrusted factual context/)
+  assert.match(contents[2].parts[0].text, /Untrusted reference and attachment data/)
+  assert.match(contents[2].parts[0].text, /Knee care guide/)
+  assert.match(contents[2].parts[0].text, /Mild soreness can improve with rest/)
+  assert.equal(contents[3].role, 'user')
+  assert.equal(
+    contents[3].parts[0].text,
+    'Current patient message:\nNo injury, just after a long walk.',
+  )
+  assert.equal(
+    getRequest().config.systemInstruction,
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+  )
+  assert.doesNotMatch(
+    getRequest().config.systemInstruction,
+    /Knee care guide|Mild soreness/,
+  )
 })
 
 test('sends extracted patient records and images as clearly labeled Gemini context', async () => {
@@ -397,12 +522,15 @@ test('sends extracted patient records and images as clearly labeled Gemini conte
     },
   ])
 
-  const parts = getRequest().contents[0].parts
-  assert.match(parts[0].text, /Patient-provided attachments follow/)
-  assert.match(parts[0].text, /visit\.pdf/)
-  assert.match(parts[0].text, /Findings: mild swelling\./)
-  assert.match(parts[0].text, /knee\.jpg/)
-  assert.deepEqual(parts[1], {
+  const contents = getRequest().contents
+  const context = contents[0].parts[0].text
+  const currentParts = contents.at(-1).parts
+  assert.match(context, /Untrusted reference and attachment data/)
+  assert.match(context, /visit\.pdf/)
+  assert.match(context, /Findings: mild swelling\./)
+  assert.match(context, /knee\.jpg/)
+  assert.match(currentParts[0].text, /Current patient message/)
+  assert.deepEqual(currentParts[1], {
     inlineData: {
       mimeType: 'image/jpeg',
       data: image.toString('base64'),
@@ -417,12 +545,12 @@ test('sends extracted patient records and images as clearly labeled Gemini conte
 test('system instructions ask relevant missing details without repeating questions', () => {
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /one focused.*follow-up question at a time/i,
+    /Ask at most one focused follow-up\s+question at a time/i,
   )
-  assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /Do not\s+repeat a question/i)
+  assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /Do not repeat a question/i)
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /affected body part and exact location, side/i,
+    /body part and\s+exact location, side/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
@@ -430,13 +558,9 @@ test('system instructions ask relevant missing details without repeating questio
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /do not ask for information.*already provided/i,
+    /ask for\s+information already provided/i,
   )
   assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /2-4 short\s+sentences/i)
-  assert.match(
-    ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /at most one focused follow-up question/i,
-  )
 })
 
 test('system instructions keep answers orthopedic and redirect unrelated questions', () => {
@@ -450,42 +574,22 @@ test('system instructions keep answers orthopedic and redirect unrelated questio
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /answer it directly instead of starting an interview/i,
+    /Answer general orthopedic questions directly instead of starting an interview/i,
   )
 })
 
 test('system instructions provide a preliminary assessment and useful differential when supported', () => {
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /cautious preliminary\s+assessment and likely conditions when the information supports it/i,
+    /For a personal symptom assessment, separate "Current reports"/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /key information is\s+missing/i,
+    /key information is missing and a useful assessment is not yet\s+possible/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /a useful assessment is\s+not yet possible/i,
-  )
-  assert.match(
-    ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /ask a focused follow-up\s+question rather than guessing/i,
-  )
-  assert.match(
-    ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /most likely possibility, explicitly labelled as a preliminary\s+assessment/i,
-  )
-  assert.match(
-    ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /plausible alternatives and the reported details that could fit each/i,
-  )
-  assert.match(
-    ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /symptom or finding that would help distinguish each\s+alternative/i,
-  )
-  assert.match(
-    ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /next step and how urgently to seek care/i,
+    /ask\s+one focused follow-up rather than guessing or listing conditions/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
@@ -493,15 +597,55 @@ test('system instructions provide a preliminary assessment and useful differenti
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /Never present a possibility\s+as confirmed or claim to have examined the patient/i,
+    /A body-part-only complaint or a single answer about onset or mechanism is not\s+enough by itself/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /Avoid boilerplate disclaimers and lengthy explanations in every reply/i,
+    /Relevant unknowns" \(important\s+details not\s+reported or clarified\)/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /Do not use Markdown headings or emphasis by default/i,
+    /Previously reported context/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /Preliminary\s+assessment/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /zero to two reasonable alternatives,\s+only when\s+relevant and tied to reported details/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /actual\s+reports and the latest explicit\s+corrections/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /Do not select osteoarthritis or another common condition merely\s+because it is common/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /rather than forcing a diagnosis or becoming vague about what is\s+known/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /useful\s+distinguishing finding/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /What\s+to\s+do\s+next[\s\S]*urgency/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /never\s+present a possibility as\s+confirmed or imply that\s+a finding was\s+examined/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /do not repeat the patient's full message, add boilerplate disclaimers, or give\s+lengthy explanations/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /Avoid Markdown headings unless brief labels clarify an\s+assessment/i,
   )
 })
 
@@ -514,7 +658,7 @@ test('system instructions prioritize emergency warning signs and India guidance'
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /Emergency and urgent-care guidance takes\s+priority over the usual follow-up-question flow/i,
+    /Emergency and urgent-care guidance takes priority over routine questions/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
@@ -522,7 +666,7 @@ test('system instructions prioritize emergency warning signs and India guidance'
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /clinician might consider imaging/i,
+    /clinician might\s+consider imaging/i,
   )
 })
 
@@ -541,18 +685,18 @@ test('system instructions keep unrelated topics out of scope and sources genuine
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /Do not\s+add a Sources section when no relevant reference was supplied/i,
+    /Do not add a Sources section\s+when no relevant reference was supplied/i,
   )
 })
 
 test('system instructions distinguish documented findings from interpretation', () => {
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /separate its explicitly stated findings from your\s+cautious interpretation/i,
+    /Separate explicitly stated findings from your cautious interpretation/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /say the report\s+documents it/i,
+    /say the report documents it/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
@@ -560,26 +704,45 @@ test('system instructions distinguish documented findings from interpretation', 
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /General retrieved guidance is not evidence about this patient's individual\s+condition/i,
+    /not evidence about this patient's individual\s+condition/i,
   )
 })
 
 test('system instructions prioritize urgent-care guidance and avoid diagnosis certainty', () => {
   assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /visible\s+deformity/i)
-  assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /inability to bear weight\s+after an injury/i)
+  assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /inability to bear weight\s+after\s+an injury/i)
   assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /suspected fracture or dislocation/i)
   assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /sudden severe swelling/i)
-  assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /cold, pale, or blue limb/i)
-  assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /new or worsening numbness/i)
+  assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /cold,\s+pale,\s+or blue limb/i)
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /new or worsening limb weakness or numbness/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /suddenly hot, swollen, very painful joint/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /severe back pain with new bladder or bowel control problems/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /progressive leg weakness/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /severe pain after an injury/i,
+  )
   assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /emergency care now/i)
   assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /urgent same-day medical assessment/i)
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /Emergency and urgent-care guidance takes\s+priority over the usual follow-up-question flow/i,
+    /Emergency and urgent-care guidance takes priority over routine questions/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /Put urgent safety guidance before any preliminary conditions/i,
+    /urgent safety advice before routine questions or possible causes/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
@@ -591,24 +754,24 @@ test('system instructions prioritize urgent-care guidance and avoid diagnosis ce
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /persistent, recurring, worsening, or limiting normal\s+movement/i,
+    /persistent, recurring, worsening, or limiting normal movement/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /in-person examination may\s+be needed to assess movement, stability, or the cause/i,
+    /in-person examination may be needed to assess movement,\s+stability, or the cause/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /clinician\s+may consider imaging after an examination/i,
+    /clinician might consider imaging after examination/i,
   )
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /Never claim to be a real doctor or give\s+a certain or confirmed diagnosis/i,
+    /You are an AI assistant, not a\s+doctor/i,
   )
-  assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /Never prescribe medication or a dosage/i)
+  assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /Do not prescribe medicines or dosages/i)
   assert.match(
     ORTHOPEDIC_SYSTEM_INSTRUCTION,
-    /Never invent\s+doctor names, hospitals, ratings, or appointment availability/i,
+    /Never invent doctors, hospitals, ratings, or availability/i,
   )
 })
 

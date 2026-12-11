@@ -1,11 +1,17 @@
 import { AIProviderError } from './aiProviderError.js'
-import { buildConversationMessages } from './conversationFormatter.js'
-import { ORTHOPEDIC_SYSTEM_INSTRUCTION } from './systemInstruction.js'
+import { getConfiguredModelId } from './modelRegistry.js'
+import {
+  buildConversationMessages,
+  buildSystemInstruction,
+} from './conversationFormatter.js'
+import { MAX_OUTPUT_TOKENS } from './generationLimits.js'
 import { getConfiguredOllamaEmbeddingModel } from '../rag/ollamaEmbeddingProvider.js'
 
-const DEFAULT_OLLAMA_MODEL = 'llama3.2'
 const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434'
 const DEFAULT_OLLAMA_TIMEOUT_MS = 120000
+const OLLAMA_PROXY_SECRET_PATTERN = /^[A-Fa-f0-9]{64}$/
+const QUICK_TUNNEL_HOST_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$/
 
 export class OllamaServiceError extends AIProviderError {
   constructor(message, code, options) {
@@ -15,10 +21,10 @@ export class OllamaServiceError extends AIProviderError {
 }
 
 export function getConfiguredOllamaModel() {
-  return process.env.OLLAMA_MODEL?.trim() || DEFAULT_OLLAMA_MODEL
+  return getConfiguredModelId('ollama') ?? ''
 }
 
-function getLocalOllamaEndpoint(baseUrl) {
+function getOllamaConnection(baseUrl) {
   let url
   try {
     url = new URL(baseUrl)
@@ -31,29 +37,70 @@ function getLocalOllamaEndpoint(baseUrl) {
   }
 
   const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  const isLoopback = ['localhost', '127.0.0.1', '::1'].includes(hostname)
+  const isQuickTunnel = QUICK_TUNNEL_HOST_PATTERN.test(hostname)
+  const hasCredentials = Boolean(url.username || url.password)
+  if (isLoopback) {
+    if (!['http:', 'https:'].includes(url.protocol) || hasCredentials) {
+      throw new OllamaServiceError(
+        'Ollama configuration is invalid.',
+        'OLLAMA_CONFIGURATION_INVALID',
+      )
+    }
+    return { origin: url.origin, isRemote: false }
+  }
+
   if (
-    !['http:', 'https:'].includes(url.protocol) ||
-    !['localhost', '127.0.0.1', '::1'].includes(hostname) ||
-    url.username ||
-    url.password
+    !isQuickTunnel ||
+    url.protocol !== 'https:' ||
+    hasCredentials ||
+    url.port ||
+    !['', '/'].includes(url.pathname) ||
+    url.search ||
+    url.hash ||
+    ![url.origin, `${url.origin}/`].includes(baseUrl)
   ) {
     throw new OllamaServiceError(
-      'Ollama must use a local service URL.',
+      'Ollama must use a loopback URL or an HTTPS Cloudflare Quick Tunnel URL.',
       'OLLAMA_CONFIGURATION_INVALID',
     )
   }
 
-  return `${url.origin.replace(/\/+$/, '')}/api/chat`
+  return { origin: url.origin, isRemote: true }
 }
 
-function getLocalOllamaShowEndpoint(baseUrl) {
-  const chatEndpoint = getLocalOllamaEndpoint(baseUrl)
-  return `${chatEndpoint.slice(0, -'/api/chat'.length)}/api/show`
-}
+function createOllamaRequest(
+  baseUrl,
+  path,
+  getProxySecret,
+  options,
+) {
+  const connection = getOllamaConnection(baseUrl)
+  const headers = { ...options.headers }
 
-function getLocalOllamaTagsEndpoint(baseUrl) {
-  const chatEndpoint = getLocalOllamaEndpoint(baseUrl)
-  return `${chatEndpoint.slice(0, -'/api/chat'.length)}/api/tags`
+  if (connection.isRemote) {
+    const secret =
+      typeof getProxySecret === 'function' ? getProxySecret() : ''
+    if (
+      typeof secret !== 'string' ||
+      !OLLAMA_PROXY_SECRET_PATTERN.test(secret.trim())
+    ) {
+      throw new OllamaServiceError(
+        'Ollama proxy authentication is not configured.',
+        'OLLAMA_CONFIGURATION_INVALID',
+      )
+    }
+    headers.authorization = `Bearer ${secret.trim()}`
+  }
+
+  return {
+    url: `${connection.origin}${path}`,
+    options: {
+      ...options,
+      headers,
+      ...(connection.isRemote ? { redirect: 'error' } : {}),
+    },
+  }
 }
 
 function isMissingModel(status, message) {
@@ -76,10 +123,132 @@ function isConfiguredModelListed(models, configuredModel) {
   })
 }
 
+const OLLAMA_MODEL_NAME_PATTERN =
+  /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$/
+
+function getInstalledModelNames(models) {
+  if (!Array.isArray(models)) {
+    return []
+  }
+  return [
+    ...new Set(
+      models
+        .map((model) =>
+          typeof model?.name === 'string' ? model.name.trim() : '',
+        )
+        .filter((name) => OLLAMA_MODEL_NAME_PATTERN.test(name)),
+    ),
+  ].slice(0, 100)
+}
+
+async function fetchInstalledModelNames({
+  fetchImpl,
+  getBaseUrl,
+  getProxySecret,
+  timeoutMs,
+}) {
+  if (typeof fetchImpl !== 'function') {
+    throw new OllamaServiceError(
+      'Ollama is unavailable.',
+      'OLLAMA_CONNECTION_FAILED',
+    )
+  }
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
+    throw new OllamaServiceError(
+      'Ollama timeout configuration is invalid.',
+      'OLLAMA_CONFIGURATION_INVALID',
+    )
+  }
+
+  let request
+  try {
+    request = createOllamaRequest(
+      getBaseUrl(),
+      '/api/tags',
+      getProxySecret,
+      {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      },
+    )
+  } catch (error) {
+    throw new OllamaServiceError(
+      'Ollama configuration is invalid.',
+      'OLLAMA_CONFIGURATION_INVALID',
+      { cause: error },
+    )
+  }
+
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    request.options.signal = controller.signal
+    const response = await fetchImpl(request.url, request.options)
+    if (!response.ok) {
+      throw new OllamaServiceError(
+        'Ollama is unavailable.',
+        'OLLAMA_CONNECTION_FAILED',
+      )
+    }
+
+    let payload
+    try {
+      payload = await response.json()
+    } catch (error) {
+      throw new OllamaServiceError(
+        'Ollama returned an invalid model list.',
+        'OLLAMA_INVALID_RESPONSE',
+        { cause: error },
+      )
+    }
+    if (!Array.isArray(payload?.models)) {
+      throw new OllamaServiceError(
+        'Ollama returned an invalid model list.',
+        'OLLAMA_INVALID_RESPONSE',
+      )
+    }
+    return getInstalledModelNames(payload.models)
+  } catch (error) {
+    if (error instanceof AIProviderError) {
+      throw error
+    }
+    if (controller.signal.aborted || error?.name === 'AbortError') {
+      throw new OllamaServiceError(
+        'Ollama did not respond in time.',
+        'OLLAMA_TIMEOUT',
+        { cause: error },
+      )
+    }
+    throw new OllamaServiceError(
+      'Ollama is unavailable.',
+      'OLLAMA_CONNECTION_FAILED',
+      { cause: error },
+    )
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+export async function getInstalledOllamaModelNames({
+  fetchImpl = globalThis.fetch,
+  getBaseUrl = () =>
+    process.env.OLLAMA_BASE_URL?.trim() || DEFAULT_OLLAMA_BASE_URL,
+  getProxySecret = () => process.env.OLLAMA_PROXY_SECRET?.trim() || '',
+  timeoutMs = 1000,
+} = {}) {
+  return fetchInstalledModelNames({
+    fetchImpl,
+    getBaseUrl,
+    getProxySecret,
+    timeoutMs,
+  })
+}
+
 export async function checkOllamaAvailability({
   fetchImpl = globalThis.fetch,
   getBaseUrl = () =>
     process.env.OLLAMA_BASE_URL?.trim() || DEFAULT_OLLAMA_BASE_URL,
+  getProxySecret = () => process.env.OLLAMA_PROXY_SECRET?.trim() || '',
   getModelName = getConfiguredOllamaModel,
   getEmbeddingModelName = getConfiguredOllamaEmbeddingModel,
   timeoutMs = 1000,
@@ -88,6 +257,9 @@ export async function checkOllamaAvailability({
     return {
       available: false,
       reason: 'service_unavailable',
+      serviceAvailable: false,
+      configuredModelAvailable: false,
+      installedModels: [],
       embeddingModelAvailable: false,
     }
   }
@@ -97,6 +269,9 @@ export async function checkOllamaAvailability({
     return {
       available: false,
       reason: 'model_not_configured',
+      serviceAvailable: false,
+      configuredModelAvailable: false,
+      installedModels: [],
       embeddingModelAvailable: false,
     }
   }
@@ -105,73 +280,47 @@ export async function checkOllamaAvailability({
     return {
       available: false,
       reason: 'model_not_configured',
+      serviceAvailable: false,
+      configuredModelAvailable: false,
+      installedModels: [],
       embeddingModelAvailable: false,
     }
   }
 
-  let endpoint
   try {
-    endpoint = getLocalOllamaTagsEndpoint(getBaseUrl())
-  } catch {
-    return {
-      available: false,
-      reason: 'configuration_invalid',
-      embeddingModelAvailable: false,
-    }
-  }
-
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
-
-  try {
-    const response = await fetchImpl(endpoint, {
-      method: 'GET',
-      headers: { accept: 'application/json' },
-      signal: controller.signal,
+    const installedModels = await fetchInstalledModelNames({
+      fetchImpl,
+      getBaseUrl,
+      getProxySecret,
+      timeoutMs,
     })
-    if (!response.ok) {
-      return {
-        available: false,
-        reason: 'service_unavailable',
-        embeddingModelAvailable: false,
-      }
-    }
-
-    let payload
-    try {
-      payload = await response.json()
-    } catch {
-      return {
-        available: false,
-        reason: 'service_unavailable',
-        embeddingModelAvailable: false,
-      }
-    }
-    if (!Array.isArray(payload?.models)) {
-      return {
-        available: false,
-        reason: 'service_unavailable',
-        embeddingModelAvailable: false,
-      }
-    }
-
+    const configuredModelAvailable = isConfiguredModelListed(
+      installedModels.map((name) => ({ name })),
+      model,
+    )
     return {
-      ...(isConfiguredModelListed(payload.models, model)
-        ? { available: true, reason: null }
-        : { available: false, reason: 'model_not_installed' }),
+      available: configuredModelAvailable,
+      reason: configuredModelAvailable ? null : 'model_not_installed',
+      serviceAvailable: true,
+      configuredModelAvailable,
+      installedModels,
       embeddingModelAvailable: isConfiguredModelListed(
-        payload.models,
+        installedModels.map((name) => ({ name })),
         embeddingModel,
       ),
     }
-  } catch {
+  } catch (error) {
     return {
       available: false,
-      reason: 'service_unavailable',
+      reason:
+        error.code === 'OLLAMA_CONFIGURATION_INVALID'
+          ? 'configuration_invalid'
+          : 'service_unavailable',
+      serviceAvailable: false,
+      configuredModelAvailable: false,
+      installedModels: [],
       embeddingModelAvailable: false,
     }
-  } finally {
-    clearTimeout(timeout)
   }
 }
 
@@ -179,6 +328,7 @@ export function createOllamaService({
   fetchImpl = globalThis.fetch,
   getBaseUrl = () =>
     process.env.OLLAMA_BASE_URL?.trim() || DEFAULT_OLLAMA_BASE_URL,
+  getProxySecret = () => process.env.OLLAMA_PROXY_SECRET?.trim() || '',
   getModelName = getConfiguredOllamaModel,
   timeoutMs = Number.parseInt(
     process.env.OLLAMA_TIMEOUT_MS || String(DEFAULT_OLLAMA_TIMEOUT_MS),
@@ -187,7 +337,7 @@ export function createOllamaService({
 } = {}) {
   const visionCapabilities = new Map()
 
-  async function validateAttachments(attachments = []) {
+  async function validateAttachments(attachments = [], { modelName } = {}) {
     const imageAttachments = attachments.filter(
       (attachment) => attachment.kind === 'image',
     )
@@ -207,7 +357,7 @@ export function createOllamaService({
       )
     }
 
-    const model = getModelName()
+    const model = modelName ?? getModelName()
     if (typeof model !== 'string' || !model.trim()) {
       throw new OllamaServiceError(
         'Ollama model configuration is missing.',
@@ -215,8 +365,17 @@ export function createOllamaService({
       )
     }
     const normalizedModel = model.trim()
-    const endpoint = getLocalOllamaShowEndpoint(getBaseUrl())
-    const capabilityKey = `${endpoint}\0${normalizedModel}`
+    const request = createOllamaRequest(
+      getBaseUrl(),
+      '/api/show',
+      getProxySecret,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: normalizedModel }),
+      },
+    )
+    const capabilityKey = `${request.url}\0${normalizedModel}`
     if (visionCapabilities.get(capabilityKey) === true) {
       return
     }
@@ -225,12 +384,8 @@ export function createOllamaService({
     const timeout = setTimeout(() => controller.abort(), timeoutMs)
 
     try {
-      const response = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: normalizedModel }),
-        signal: controller.signal,
-      })
+      request.options.signal = controller.signal
+      const response = await fetchImpl(request.url, request.options)
 
       let payload
       try {
@@ -294,6 +449,7 @@ export function createOllamaService({
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
+    { modelName } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('Ollama message must be a non-empty string.')
@@ -313,8 +469,7 @@ export function createOllamaService({
       )
     }
 
-    const endpoint = getLocalOllamaEndpoint(getBaseUrl())
-    const model = getModelName()
+    const model = modelName ?? getModelName()
     if (typeof model !== 'string' || !model.trim()) {
       throw new OllamaServiceError(
         'Ollama model configuration is missing.',
@@ -322,14 +477,17 @@ export function createOllamaService({
       )
     }
 
-    await validateAttachments(attachments)
+    await validateAttachments(attachments, { modelName: model })
     const messages = [
-      { role: 'system', content: ORTHOPEDIC_SYSTEM_INSTRUCTION },
+      {
+        role: 'system',
+        content: buildSystemInstruction(),
+      },
       ...buildConversationMessages(
         message,
         conversationHistory,
-        retrievedReferences,
         attachments,
+        retrievedReferences,
       ),
     ]
     const imageData = attachments
@@ -341,20 +499,27 @@ export function createOllamaService({
     if (imageData.length > 0) {
       messages.at(-1).images = imageData
     }
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), timeoutMs)
-
-    try {
-      const response = await fetchImpl(endpoint, {
+    const request = createOllamaRequest(
+      getBaseUrl(),
+      '/api/chat',
+      getProxySecret,
+      {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           model: model.trim(),
           messages,
+          options: { num_predict: MAX_OUTPUT_TOKENS },
           stream: false,
         }),
-        signal: controller.signal,
-      })
+      },
+    )
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), timeoutMs)
+
+    try {
+      request.options.signal = controller.signal
+      const response = await fetchImpl(request.url, request.options)
 
       let payload
       try {
@@ -418,7 +583,7 @@ export function createOllamaService({
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
-    { signal } = {},
+    { signal, modelName } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('Ollama message must be a non-empty string.')
@@ -438,8 +603,7 @@ export function createOllamaService({
       )
     }
 
-    const endpoint = getLocalOllamaEndpoint(getBaseUrl())
-    const model = getModelName()
+    const model = modelName ?? getModelName()
     if (typeof model !== 'string' || !model.trim()) {
       throw new OllamaServiceError(
         'Ollama model configuration is missing.',
@@ -447,14 +611,17 @@ export function createOllamaService({
       )
     }
 
-    await validateAttachments(attachments)
+    await validateAttachments(attachments, { modelName: model })
     const messages = [
-      { role: 'system', content: ORTHOPEDIC_SYSTEM_INSTRUCTION },
+      {
+        role: 'system',
+        content: buildSystemInstruction(),
+      },
       ...buildConversationMessages(
         message,
         conversationHistory,
-        retrievedReferences,
         attachments,
+        retrievedReferences,
       ),
     ]
     const imageData = attachments
@@ -467,6 +634,21 @@ export function createOllamaService({
       messages.at(-1).images = imageData
     }
 
+    const request = createOllamaRequest(
+      getBaseUrl(),
+      '/api/chat',
+      getProxySecret,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: model.trim(),
+          messages,
+          options: { num_predict: MAX_OUTPUT_TOKENS },
+          stream: true,
+        }),
+      },
+    )
     const controller = new AbortController()
     const abortRequest = () => controller.abort()
     if (signal?.aborted) {
@@ -479,16 +661,8 @@ export function createOllamaService({
     let completed = false
 
     try {
-      const response = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          model: model.trim(),
-          messages,
-          stream: true,
-        }),
-        signal: controller.signal,
-      })
+      request.options.signal = controller.signal
+      const response = await fetchImpl(request.url, request.options)
 
       if (!response.ok) {
         let payload

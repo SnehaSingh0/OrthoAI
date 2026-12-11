@@ -7,6 +7,7 @@
     "test": "node --test",
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
+    "ollama:proxy": "node scripts/ollamaTunnelProxy.js",
     "db:test": "node scripts/testDatabaseConnection.js",
     "db:migrate": "node scripts/runMigrations.js",
     "rag:ingest": "node scripts/ingestDocument.js"

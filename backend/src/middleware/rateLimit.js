@@ -6,6 +6,7 @@ export function createRateLimit({
   message = 'Too many requests. Please try again later.',
   now = Date.now,
   maxTrackedClients = DEFAULT_MAX_TRACKED_CLIENTS,
+  keyGenerator,
 } = {}) {
   if (
     !Number.isInteger(windowMs) ||
@@ -13,7 +14,8 @@ export function createRateLimit({
     !Number.isInteger(maxRequests) ||
     maxRequests < 1 ||
     !Number.isInteger(maxTrackedClients) ||
-    maxTrackedClients < 1
+    maxTrackedClients < 1 ||
+    (keyGenerator !== undefined && typeof keyGenerator !== 'function')
   ) {
     throw new TypeError('Rate-limit settings must be positive integers.')
   }
@@ -33,10 +35,13 @@ export function createRateLimit({
       }
     }
 
+    const generatedKey = keyGenerator?.(request)
     const client =
-      typeof request.ip === 'string' && request.ip
-        ? request.ip
-        : request.socket?.remoteAddress || 'unknown'
+      typeof generatedKey === 'string' && generatedKey
+        ? generatedKey
+        : typeof request.ip === 'string' && request.ip
+          ? request.ip
+          : request.socket?.remoteAddress || 'unknown'
     let window = clients.get(client)
 
     if (!window || window.resetAt <= timestamp) {

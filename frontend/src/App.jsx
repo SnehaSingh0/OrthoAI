@@ -43,6 +43,28 @@ function isMobileViewport() {
 }
 
 function getProviderUnavailableMessage(provider, reason) {
+  if (provider === 'openrouter') {
+    if (reason === 'catalog_unavailable') {
+      return 'OpenRouter free-model pricing could not be verified. Try again later; no paid model fallback is used.'
+    }
+    if (reason === 'model_unavailable') {
+      return 'This OpenRouter model is no longer listed at zero cost. Choose another available model.'
+    }
+    if (
+      reason === 'embedding_provider_not_configured' ||
+      reason === 'embedding_profile_unavailable'
+    ) {
+      return 'OpenRouter uses the configured RAG embedding provider (Gemini by default). Configure it and index its profile before using this model.'
+    }
+    if (reason === 'configuration_invalid') {
+      return 'The configured RAG embedding provider is unsupported. Ask the service operator to check it.'
+    }
+    if (reason === 'service_unavailable') {
+      return 'OpenRouter or the configured retrieval service is temporarily unavailable.'
+    }
+    return 'OpenRouter is not configured on the backend. Ask the service operator to configure it.'
+  }
+
   if (provider === 'groq') {
     if (reason === 'embedding_provider_not_configured') {
       return 'Groq needs RAG_EMBEDDING_PROVIDER set to gemini, openai, or ollama, with knowledge documents indexed for that embedding profile. No automatic provider fallback is used.'
@@ -77,6 +99,17 @@ function getProviderUnavailableMessage(provider, reason) {
 }
 
 function getProviderUnavailableLabel(provider, reason) {
+  if (provider === 'openrouter') {
+    if (reason === 'catalog_unavailable') return 'pricing check unavailable'
+    if (reason === 'model_unavailable') return 'model no longer verified free'
+    if (reason === 'embedding_profile_unavailable') return 'RAG profile not indexed'
+    if (reason === 'embedding_provider_not_configured') {
+      return 'RAG provider not configured'
+    }
+    if (reason === 'configuration_invalid') return 'RAG configuration invalid'
+    if (reason === 'service_unavailable') return 'temporarily unavailable'
+    return 'not configured'
+  }
   if (provider === 'groq') {
     if (reason === 'embedding_provider_not_configured') {
       return 'RAG provider not configured'
@@ -102,6 +135,7 @@ function getProviderStatusLabel(provider, status) {
     gemini: 'Gemini',
     openai: 'OpenAI',
     groq: 'Groq',
+    openrouter: 'OpenRouter',
   }
   const name = names[provider] ?? provider
   if (status === 'configured') return `${name} (configured)`
@@ -131,6 +165,7 @@ function App() {
   )
   const [configuredProvider, setConfiguredProvider] = useState()
   const [providerAvailability, setProviderAvailability] = useState()
+  const [modelCatalog, setModelCatalog] = useState([])
   const [providerSelectionStatus, setProviderSelectionStatus] =
     useState('checking')
   const [aiSelection, setAISelection] = useState(getSavedAISelection)
@@ -200,6 +235,7 @@ function App() {
         if (isCurrent) {
           setConfiguredProvider(availability.configuredProvider)
           setProviderAvailability(availability.providers)
+          setModelCatalog(availability.models)
           setProviderSelectionStatus(
             availability.supportsRequestSelection ? 'supported' : 'unsupported',
           )
@@ -493,7 +529,11 @@ function App() {
     }
   }
 
-  async function handleSendMessage(content, attachments = []) {
+  async function handleSendMessage(
+    content,
+    attachments = [],
+    onAccepted = () => {},
+  ) {
     if (isChatBusy || chatSubmissionActiveRef.current) {
       return false
     }
@@ -548,6 +588,7 @@ function App() {
           onConversationId(id) {
             streamConversationId = id
             dispatch({ type: 'conversation-created', conversationId: id })
+            onAccepted()
           },
           onToken(text) {
             if (!firstTokenRecorded) {
@@ -584,6 +625,7 @@ function App() {
           type: 'conversation-created',
           conversationId: result.conversationId,
         })
+        onAccepted()
       }
       const assistantMessage = {
         id: assistantMessageId,
@@ -607,6 +649,12 @@ function App() {
       }
       return true
     } catch (error) {
+      if (!streamConversationId) {
+        dispatch({
+          type: 'user-message-removed',
+          messageId: newMessage.id,
+        })
+      }
       if (hasStreamedResponse) {
         dispatch({
           type: 'assistant-message-removed',
@@ -740,6 +788,18 @@ function App() {
       ? aiSelection ?? getDefaultAISelection(configuredProvider)
       : getDefaultAISelection(configuredProvider)
     : undefined
+  const activeModelChoices = modelCatalog.filter(
+    (model) =>
+      model.hosting ===
+      (activeAISelection?.mode === 'local' ? 'local' : 'hosted'),
+  )
+  const selectedModel =
+    activeModelChoices.find(
+      (model) => model.id === activeAISelection?.modelId,
+    ) ??
+    activeModelChoices.find(
+      (model) => model.provider === activeAISelection?.provider,
+    )
 
   function updateAISelection(nextSelection) {
     setAISelection(nextSelection)
@@ -793,6 +853,8 @@ function App() {
                                 ? 'openai'
                                 : configuredProvider === 'groq'
                                   ? 'groq'
+                                  : configuredProvider === 'openrouter'
+                                    ? 'openrouter'
                                   : 'gemini',
                         },
                   )
@@ -812,64 +874,58 @@ function App() {
                       )})`}
                 </option>
               </select>
-              {activeAISelection.mode === 'cloud' && (
+              {activeAISelection.mode && (
                 <select
-                  aria-label="Cloud AI provider"
+                  aria-label="AI model"
                   disabled={
                     !providerSelectionSupported ||
                     !providerAvailability ||
+                    modelCatalog.length === 0 ||
                     isChatBusy
                   }
-                  onChange={(event) =>
+                  onChange={(event) => {
+                    const model = activeModelChoices.find(
+                      (entry) => entry.id === event.target.value,
+                    )
+                    if (!model) {
+                      return
+                    }
                     updateAISelection({
-                      mode: 'cloud',
-                      provider: event.target.value,
+                      mode: model.hosting === 'local' ? 'local' : 'cloud',
+                      provider: model.provider,
+                      modelId: model.id,
                     })
-                  }
-                  value={activeAISelection.provider}
+                  }}
+                  value={selectedModel?.id ?? ''}
                 >
-                  <option
-                    disabled={!providerAvailability?.gemini?.available}
-                    value="gemini"
-                  >
-                    {providerAvailability?.gemini?.available
-                      ? getProviderStatusLabel(
-                          'gemini',
-                          providerAvailability.gemini.status,
-                        )
-                      : `Gemini (${getProviderUnavailableLabel(
-                          'gemini',
-                          providerAvailability?.gemini?.reason,
-                        )})`}
-                  </option>
-                  <option
-                    disabled={!providerAvailability?.openai?.available}
-                    value="openai"
-                  >
-                    {providerAvailability?.openai?.available
-                      ? getProviderStatusLabel(
-                          'openai',
-                          providerAvailability.openai.status,
-                        )
-                      : `OpenAI (${getProviderUnavailableLabel(
-                          'openai',
-                          providerAvailability?.openai?.reason,
-                        )})`}
-                  </option>
-                  <option
-                    disabled={!providerAvailability?.groq?.available}
-                    value="groq"
-                  >
-                    {providerAvailability?.groq?.available
-                      ? getProviderStatusLabel(
-                          'groq',
-                          providerAvailability.groq.status,
-                        )
-                      : `Groq (${getProviderUnavailableLabel(
-                          'groq',
-                          providerAvailability?.groq?.reason,
-                        )})`}
-                  </option>
+                  {activeModelChoices.length === 0 && (
+                    <option value="">No models configured</option>
+                  )}
+                  {activeModelChoices.map((model) => {
+                    const pricingLabel =
+                      model.pricing.status === 'verified_zero_cost'
+                        ? ' · free-tier, limits apply'
+                        : model.pricing.status === 'local'
+                          ? ' · local'
+                          : ' · pricing unverified'
+                    const availabilityLabel = model.available
+                      ? ''
+                      : ` (${getProviderUnavailableLabel(
+                          model.provider,
+                          model.reason,
+                        )})`
+                    return (
+                      <option
+                        disabled={!model.available || !model.enabled}
+                        key={model.id}
+                        value={model.id}
+                      >
+                        {model.name} — {model.provider}
+                        {pricingLabel}
+                        {availabilityLabel}
+                      </option>
+                    )
+                  })}
                 </select>
               )}
             </div>
@@ -1007,8 +1063,6 @@ function App() {
                   <span className="empty-state__mark" aria-hidden="true">
                     O
                   </span>
-                  <h1>What can I help with?</h1>
-                  <p>Ask about bones, joints, pain, or recovery.</p>
                 </div>
               )}
             {messages.map((message) => (

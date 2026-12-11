@@ -10,6 +10,8 @@ import {
   SUPPORTED_EMBEDDING_PROVIDER_NAMES,
 } from '../services/rag/embeddingService.js'
 import { getConfiguredOllamaEmbeddingModel } from '../services/rag/ollamaEmbeddingProvider.js'
+import { getPublicModelCatalog } from '../services/ai/publicModelCatalog.js'
+import { isOpenRouterConfigured } from '../services/ai/openRouterService.js'
 
 const OLLAMA_UNAVAILABLE_REASONS = new Set([
   'configuration_invalid',
@@ -25,20 +27,35 @@ const OLLAMA_EMBEDDING_UNAVAILABLE_REASONS = new Set([
 ])
 
 function safeOllamaStatus(status) {
-  if (status?.available === true) {
-    return {
-      available: true,
-      reason: null,
-      embeddingModelAvailable: status.embeddingModelAvailable === true,
-    }
-  }
-
-  const reason = OLLAMA_UNAVAILABLE_REASONS.has(status?.reason)
-    ? status.reason
-    : 'service_unavailable'
+  const serviceAvailable =
+    status?.serviceAvailable === true ||
+    (status?.serviceAvailable === undefined && status?.available === true)
+  const configuredModelAvailable =
+    status?.configuredModelAvailable ?? status?.available === true
+  const installedModels = Array.isArray(status?.installedModels)
+    ? [
+        ...new Set(
+          status.installedModels
+            .filter(
+              (name) =>
+                typeof name === 'string' &&
+                /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$/.test(name),
+            )
+            .slice(0, 100),
+        ),
+      ]
+    : []
+  const reason = serviceAvailable
+    ? null
+    : OLLAMA_UNAVAILABLE_REASONS.has(status?.reason)
+      ? status.reason
+      : 'service_unavailable'
   return {
-    available: false,
+    available: serviceAvailable,
     reason,
+    serviceAvailable,
+    configuredModelAvailable: configuredModelAvailable === true,
+    installedModels,
     embeddingModelAvailable: status.embeddingModelAvailable === true,
   }
 }
@@ -48,6 +65,8 @@ export function createProviderController({
   isGeminiReady = isGeminiConfigured,
   isOpenAIReady = isOpenAIConfigured,
   isGroqReady = isGroqConfigured,
+  isOpenRouterReady = isOpenRouterConfigured,
+  getModelCatalog = getPublicModelCatalog,
   checkOllama = checkOllamaAvailability,
   checkOllamaEmbeddingProfile = async () =>
     knowledgeRepository.hasEmbeddingProfile({
@@ -83,6 +102,18 @@ export function createProviderController({
       reason: 'embedding_profile_unavailable',
     }
   },
+  checkOpenRouterEmbeddingProfile = async () => {
+    const modelInfo = createEmbeddingService({
+      providerName: 'gemini',
+    }).getModelInfo()
+    if (!modelInfo.provider || !modelInfo.embeddingModel) {
+      return false
+    }
+    return knowledgeRepository.hasEmbeddingProfile({
+      embeddingProvider: modelInfo.provider,
+      embeddingModel: modelInfo.embeddingModel,
+    })
+  },
 } = {}) {
   return {
     async getProviderAvailability(_request, response) {
@@ -92,6 +123,11 @@ export function createProviderController({
       let groqEmbeddingProfileAvailable = false
       let groqEmbeddingReason = 'embedding_provider_not_configured'
       let groqEmbeddingProviderName = ''
+      let openrouterConfigured = false
+      let openrouterEmbeddingProfileAvailable = false
+      let openrouterEmbeddingReason = 'not_configured'
+      const openrouterEmbeddingProviderName =
+        getConfiguredEmbeddingProviderName('gemini')
       let ollamaStatus
       let ollamaEmbeddingProfileAvailable = false
       let ollamaEmbeddingProfileCheckFailed = false
@@ -115,11 +151,20 @@ export function createProviderController({
       }
 
       try {
+        openrouterConfigured = isOpenRouterReady()
+      } catch {
+        openrouterConfigured = false
+      }
+
+      try {
         ollamaStatus = safeOllamaStatus(await checkOllama())
       } catch {
         ollamaStatus = {
           available: false,
           reason: 'service_unavailable',
+          serviceAvailable: false,
+          configuredModelAvailable: false,
+          installedModels: [],
           embeddingModelAvailable: false,
         }
       }
@@ -188,6 +233,34 @@ export function createProviderController({
         }
       }
 
+      if (openrouterConfigured) {
+        if (
+          !SUPPORTED_EMBEDDING_PROVIDER_NAMES.includes(
+            openrouterEmbeddingProviderName,
+          )
+        ) {
+          openrouterEmbeddingReason = 'configuration_invalid'
+        } else if (
+          (openrouterEmbeddingProviderName === 'gemini' && !geminiAvailable) ||
+          (openrouterEmbeddingProviderName === 'openai' && !openaiAvailable) ||
+          (openrouterEmbeddingProviderName === 'ollama' &&
+            (!ollamaStatus.available ||
+              !ollamaStatus.embeddingModelAvailable))
+        ) {
+          openrouterEmbeddingReason = 'embedding_provider_not_configured'
+        } else {
+          try {
+            openrouterEmbeddingProfileAvailable =
+              (await checkOpenRouterEmbeddingProfile()) === true
+            openrouterEmbeddingReason = openrouterEmbeddingProfileAvailable
+              ? null
+              : 'embedding_profile_unavailable'
+          } catch {
+            openrouterEmbeddingReason = 'service_unavailable'
+          }
+        }
+      }
+
       let embeddingReason = null
       if (
         ollamaEmbeddingProfileCheckFailed ||
@@ -201,51 +274,81 @@ export function createProviderController({
         embeddingReason = 'embedding_profile_unavailable'
       }
 
+      const providers = {
+        gemini: {
+          available: geminiAvailable,
+          reason: geminiAvailable ? null : 'not_configured',
+          status: geminiAvailable ? 'configured' : 'not_configured',
+        },
+        openai: {
+          available: openaiAvailable,
+          reason: openaiAvailable ? null : 'not_configured',
+          status: openaiAvailable ? 'configured' : 'not_configured',
+        },
+        groq: {
+          available: groqConfigured && groqEmbeddingProfileAvailable,
+          reason: !groqConfigured
+            ? 'not_configured'
+            : groqEmbeddingProfileAvailable
+              ? null
+              : groqEmbeddingReason,
+          status:
+            groqConfigured && groqEmbeddingProfileAvailable
+              ? 'configured'
+              : !groqConfigured
+                ? 'not_configured'
+                : 'temporarily_unavailable',
+          embeddingProfileAvailable: groqEmbeddingProfileAvailable,
+          embeddingReason: groqEmbeddingReason,
+        },
+        ollama: {
+          available: ollamaStatus.available,
+          reason: ollamaStatus.reason,
+          status: ollamaStatus.available
+            ? 'available'
+            : 'temporarily_unavailable',
+          embeddingModelAvailable: ollamaStatus.embeddingModelAvailable,
+          embeddingProfileAvailable: ollamaEmbeddingProfileAvailable,
+          embeddingReason: OLLAMA_EMBEDDING_UNAVAILABLE_REASONS.has(
+            embeddingReason,
+          )
+            ? embeddingReason
+            : 'service_unavailable',
+        },
+        openrouter: {
+          available:
+            openrouterConfigured && openrouterEmbeddingProfileAvailable,
+          reason: !openrouterConfigured
+            ? 'not_configured'
+            : openrouterEmbeddingReason,
+          status:
+            openrouterConfigured && openrouterEmbeddingProfileAvailable
+              ? 'configured'
+              : !openrouterConfigured
+                ? 'not_configured'
+                : 'temporarily_unavailable',
+          embeddingProfileAvailable: openrouterEmbeddingProfileAvailable,
+          embeddingProvider: openrouterEmbeddingProviderName,
+        },
+      }
+      const models = await getModelCatalog({
+        providerStatuses: {
+          ...providers,
+          ollama: {
+            ...providers.ollama,
+            serviceAvailable: ollamaStatus.serviceAvailable,
+            configuredModelAvailable:
+              ollamaStatus.configuredModelAvailable,
+            installedModels: ollamaStatus.installedModels,
+          },
+        },
+      })
+
       return response.status(200).json({
         configuredProvider,
         supportsRequestSelection: true,
-        providers: {
-          gemini: {
-            available: geminiAvailable,
-            reason: geminiAvailable ? null : 'not_configured',
-            status: geminiAvailable ? 'configured' : 'not_configured',
-          },
-          openai: {
-            available: openaiAvailable,
-            reason: openaiAvailable ? null : 'not_configured',
-            status: openaiAvailable ? 'configured' : 'not_configured',
-          },
-          groq: {
-            available: groqConfigured && groqEmbeddingProfileAvailable,
-            reason: !groqConfigured
-              ? 'not_configured'
-              : groqEmbeddingProfileAvailable
-                ? null
-                : groqEmbeddingReason,
-            status:
-              groqConfigured && groqEmbeddingProfileAvailable
-                ? 'configured'
-                : !groqConfigured
-                  ? 'not_configured'
-                  : 'temporarily_unavailable',
-            embeddingProfileAvailable: groqEmbeddingProfileAvailable,
-            embeddingReason: groqEmbeddingReason,
-          },
-          ollama: {
-            available: ollamaStatus.available,
-            reason: ollamaStatus.reason,
-            status: ollamaStatus.available
-              ? 'available'
-              : 'temporarily_unavailable',
-            embeddingModelAvailable: ollamaStatus.embeddingModelAvailable,
-            embeddingProfileAvailable: ollamaEmbeddingProfileAvailable,
-            embeddingReason: OLLAMA_EMBEDDING_UNAVAILABLE_REASONS.has(
-              embeddingReason,
-            )
-              ? embeddingReason
-              : 'service_unavailable',
-          },
-        },
+        providers,
+        models,
       })
     },
   }

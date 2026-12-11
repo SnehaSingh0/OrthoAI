@@ -1,11 +1,19 @@
 import { GoogleGenAI } from '@google/genai'
 import { AIProviderError } from './aiProviderError.js'
-import { buildConversationMessages } from './conversationFormatter.js'
-import { ORTHOPEDIC_SYSTEM_INSTRUCTION } from './systemInstruction.js'
+import {
+  getConfiguredModelId,
+  getRegistryCredential,
+} from './modelRegistry.js'
+import {
+  buildConversationMessages,
+  buildSystemInstruction,
+} from './conversationFormatter.js'
+import { MAX_OUTPUT_TOKENS } from './generationLimits.js'
 
 export { ORTHOPEDIC_SYSTEM_INSTRUCTION } from './systemInstruction.js'
 
-const DEFAULT_GEMINI_MODEL = 'gemini-3.6-flash'
+const DEFAULT_GEMINI_TIMEOUT_MS = 60000
+const GEMINI_THINKING_LEVELS = new Set(['low', 'medium', 'high'])
 const GEMINI_MAX_RETRIES = 1
 const GEMINI_MAX_RETRY_DELAY_MS = 2000
 const GEMINI_DEFAULT_503_RETRY_DELAY_MS = 500
@@ -49,7 +57,37 @@ function getRetryAfterMs(headers) {
   return Number.isFinite(retryAt) ? Math.max(0, retryAt - Date.now()) : null
 }
 
-function getRetryDelayMs(response, retries) {
+async function isClearlyRateLimited(response) {
+  if (typeof response.clone !== 'function') {
+    return false
+  }
+
+  let payload
+  try {
+    payload = await response.clone().json()
+  } catch {
+    return false
+  }
+
+  const error = payload?.error
+  const message = [
+    payload?.message,
+    error?.message,
+    error?.status,
+    error?.code,
+  ]
+    .filter((value) => typeof value === 'string')
+    .join(' ')
+    .toLowerCase()
+
+  if (/quota|billing|insufficient[_ ]quota|usage limit|credits/.test(message)) {
+    return false
+  }
+
+  return /rate.?limit|too many requests|requests per|tokens per/.test(message)
+}
+
+async function getRetryDelayMs(response, retries) {
   if (
     retries >= GEMINI_MAX_RETRIES ||
     (response.status !== 429 && response.status !== 503)
@@ -58,7 +96,10 @@ function getRetryDelayMs(response, retries) {
   }
 
   const retryAfterMs = getRetryAfterMs(response.headers)
-  if (response.status === 429 && retryAfterMs === null) {
+  if (
+    response.status === 429 &&
+    (retryAfterMs === null || !(await isClearlyRateLimited(response)))
+  ) {
     return null
   }
 
@@ -118,7 +159,7 @@ function createRetryingFetch(
         input,
         signal ? { ...init, signal } : init,
       )
-      const delayMs = getRetryDelayMs(response, retries)
+      const delayMs = await getRetryDelayMs(response, retries)
       if (delayMs === null) {
         return response
       }
@@ -134,14 +175,14 @@ function createRetryingFetch(
 function toGeminiContents(
   message,
   conversationHistory,
-  references,
   attachments = [],
+  references = [],
 ) {
   const messages = buildConversationMessages(
     message,
     conversationHistory,
-    references,
     attachments,
+    references,
   )
 
   if (
@@ -196,7 +237,9 @@ function getTextParts(contents) {
 
 function getRequestMetrics({
   model,
+  systemInstruction,
   message,
+  conversationHistory,
   contents,
   references,
   attachments,
@@ -205,12 +248,25 @@ function getRequestMetrics({
   const safeReferences = Array.isArray(references) ? references : []
   const safeAttachments = Array.isArray(attachments) ? attachments : []
   const textParts = getTextParts(contents)
-  const historyTextParts =
-    typeof contents === 'string' ? [] : textParts.slice(0, -1)
-  const historyMessageCount =
-    typeof contents === 'string' ? 0 : Math.max(0, contents.length - 1)
-  const historyTextCharacters = historyTextParts.reduce(
-    (total, text) => total + text.length,
+  const historyMessages = (Array.isArray(conversationHistory)
+    ? conversationHistory
+    : []
+  ).filter(
+    (entry) =>
+      (entry?.role === 'user' || entry?.role === 'assistant') &&
+      typeof entry.message_content === 'string' &&
+      entry.message_content.trim(),
+  )
+  const mostRecent = historyMessages.at(-1)
+  if (
+    mostRecent?.role === 'user' &&
+    mostRecent.message_content.trim() === message.trim()
+  ) {
+    historyMessages.pop()
+  }
+  const historyMessageCount = historyMessages.length
+  const historyTextCharacters = historyMessages.reduce(
+    (total, entry) => total + entry.message_content.length,
     0,
   )
   const inputTextCharacters = textParts.reduce(
@@ -235,7 +291,7 @@ function getRequestMetrics({
   return {
     model,
     streaming,
-    systemInstructionCharacters: ORTHOPEDIC_SYSTEM_INSTRUCTION.length,
+    systemInstructionCharacters: systemInstruction.length,
     currentMessageCharacters: message.trim().length,
     conversationHistoryMessageCount: historyMessageCount,
     conversationHistoryTextCharacters: historyTextCharacters,
@@ -244,17 +300,64 @@ function getRequestMetrics({
     attachmentCount: safeAttachments.length,
     attachmentPayloadBytes,
     inputTextCharacters,
-    totalPromptTextCharacters:
-      ORTHOPEDIC_SYSTEM_INSTRUCTION.length + inputTextCharacters,
+    totalPromptTextCharacters: systemInstruction.length + inputTextCharacters,
   }
 }
 
 export function getConfiguredGeminiModel() {
-  return process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL
+  return getConfiguredModelId('gemini') ?? ''
+}
+
+export function getConfiguredGeminiTimeoutMs(environment = process.env) {
+  const configuredTimeout = environment.GEMINI_TIMEOUT_MS
+  if (
+    configuredTimeout === undefined ||
+    (typeof configuredTimeout === 'string' && !configuredTimeout.trim())
+  ) {
+    return DEFAULT_GEMINI_TIMEOUT_MS
+  }
+
+  const timeoutMs = Number(configuredTimeout)
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
+    throw new GeminiServiceError(
+      'GEMINI_TIMEOUT_MS must be a positive integer.',
+      'GEMINI_TIMEOUT_INVALID',
+    )
+  }
+
+  return timeoutMs
+}
+
+export function getConfiguredGeminiThinkingLevel(environment = process.env) {
+  const configuredLevel = environment.GEMINI_THINKING_LEVEL
+  if (configuredLevel === undefined) {
+    return undefined
+  }
+
+  if (typeof configuredLevel !== 'string') {
+    throw new GeminiServiceError(
+      'GEMINI_THINKING_LEVEL must be low, medium, or high.',
+      'GEMINI_THINKING_LEVEL_INVALID',
+    )
+  }
+
+  const thinkingLevel = configuredLevel.trim().toLowerCase()
+  if (!thinkingLevel) {
+    return undefined
+  }
+
+  if (!GEMINI_THINKING_LEVELS.has(thinkingLevel)) {
+    throw new GeminiServiceError(
+      'GEMINI_THINKING_LEVEL must be low, medium, or high.',
+      'GEMINI_THINKING_LEVEL_INVALID',
+    )
+  }
+
+  return thinkingLevel
 }
 
 export function isGeminiConfigured() {
-  return Boolean(process.env.GEMINI_API_KEY?.trim())
+  return Boolean(getRegistryCredential('gemini'))
 }
 
 export function createGeminiService({
@@ -263,25 +366,48 @@ export function createGeminiService({
   sleep = waitForRetry,
   onRetry = (metadata) =>
     console.warn('Retrying transient Gemini request', metadata),
-  getApiKey = () => process.env.GEMINI_API_KEY,
+  getApiKey = () => getRegistryCredential('gemini'),
   getModelName = getConfiguredGeminiModel,
+  getTimeoutMs = () => getConfiguredGeminiTimeoutMs(),
+  getThinkingLevel = () => getConfiguredGeminiThinkingLevel(),
   onRequestMetrics = (metrics) =>
     console.info('OrthoAI Gemini request metrics', metrics),
 } = {}) {
-function createClientOptions(signal) {
-  return {
-    httpOptions: {
-      fetch: createRetryingFetch(fetchImpl, signal, sleep, onRetry),
-      retryOptions: { attempts: 1 },
-    },
+  function getGenerationConfig() {
+    const thinkingLevel = getThinkingLevel()
+    return {
+      systemInstruction: buildSystemInstruction(),
+      maxOutputTokens: MAX_OUTPUT_TOKENS,
+      ...(thinkingLevel
+        ? { thinkingConfig: { thinkingLevel } }
+        : {}),
+    }
   }
-}
+
+  function createClientOptions(signal) {
+    const timeoutMs = getTimeoutMs()
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
+      throw new GeminiServiceError(
+        'Gemini timeout configuration is invalid.',
+        'GEMINI_TIMEOUT_INVALID',
+      )
+    }
+
+    return {
+      httpOptions: {
+        fetch: createRetryingFetch(fetchImpl, signal, sleep, onRetry),
+        timeout: timeoutMs,
+        retryOptions: { attempts: 1 },
+      },
+    }
+  }
 
   async function generateGeminiResponse(
     message,
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
+    { modelName } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('Gemini message must be a non-empty string.')
@@ -296,17 +422,20 @@ function createClientOptions(signal) {
     }
 
     try {
-      const model = getModelName()
+      const model = modelName ?? getModelName()
+      const config = getGenerationConfig()
       const contents = toGeminiContents(
         message,
         conversationHistory,
-        retrievedReferences,
         attachments,
+        retrievedReferences,
       )
       onRequestMetrics(
         getRequestMetrics({
           model,
+          systemInstruction: config.systemInstruction,
           message,
+          conversationHistory,
           contents,
           references: retrievedReferences,
           attachments,
@@ -317,9 +446,7 @@ function createClientOptions(signal) {
       const response = await client.models.generateContent({
         model,
         contents,
-        config: {
-          systemInstruction: ORTHOPEDIC_SYSTEM_INSTRUCTION,
-        },
+        config,
       })
 
       if (typeof response.text !== 'string' || !response.text.trim()) {
@@ -345,7 +472,7 @@ function createClientOptions(signal) {
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
-    { signal } = {},
+    { signal, modelName } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('Gemini message must be a non-empty string.')
@@ -360,17 +487,20 @@ function createClientOptions(signal) {
     }
 
     try {
-      const model = getModelName()
+      const model = modelName ?? getModelName()
+      const config = getGenerationConfig()
       const contents = toGeminiContents(
         message,
         conversationHistory,
-        retrievedReferences,
         attachments,
+        retrievedReferences,
       )
       onRequestMetrics(
         getRequestMetrics({
           model,
+          systemInstruction: config.systemInstruction,
           message,
+          conversationHistory,
           contents,
           references: retrievedReferences,
           attachments,
@@ -381,9 +511,7 @@ function createClientOptions(signal) {
       const stream = await client.models.generateContentStream({
         model,
         contents,
-        config: {
-          systemInstruction: ORTHOPEDIC_SYSTEM_INSTRUCTION,
-        },
+        config,
       })
       let receivedText = false
       for await (const chunk of stream) {

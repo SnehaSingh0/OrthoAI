@@ -1,9 +1,15 @@
 import OpenAI from 'openai'
 import { AIProviderError } from './aiProviderError.js'
-import { buildConversationMessages } from './conversationFormatter.js'
-import { ORTHOPEDIC_SYSTEM_INSTRUCTION } from './systemInstruction.js'
+import {
+  getConfiguredModelId,
+  getRegistryCredential,
+} from './modelRegistry.js'
+import {
+  buildConversationMessages,
+  buildSystemInstruction,
+} from './conversationFormatter.js'
+import { MAX_OUTPUT_TOKENS } from './generationLimits.js'
 
-const DEFAULT_OPENAI_MODEL = 'gpt-6.1-terra'
 const OPENAI_MAX_RETRIES = 0
 const DEFAULT_OPENAI_TIMEOUT_MS = 120000
 
@@ -15,11 +21,11 @@ export class OpenAIServiceError extends AIProviderError {
 }
 
 export function getConfiguredOpenAIModel() {
-  return process.env.OPENAI_MODEL?.trim() || DEFAULT_OPENAI_MODEL
+  return getConfiguredModelId('openai') ?? ''
 }
 
 export function isOpenAIConfigured() {
-  return Boolean(process.env.OPENAI_API_KEY?.trim())
+  return Boolean(getRegistryCredential('openai'))
 }
 
 function toOpenAIMessages(
@@ -31,8 +37,8 @@ function toOpenAIMessages(
   const messages = buildConversationMessages(
     message,
     conversationHistory,
-    retrievedReferences,
     attachments,
+    retrievedReferences,
   )
   const imageAttachments = attachments.filter(
     (attachment) =>
@@ -40,7 +46,10 @@ function toOpenAIMessages(
   )
 
   return [
-    { role: 'system', content: ORTHOPEDIC_SYSTEM_INSTRUCTION },
+    {
+      role: 'system',
+      content: buildSystemInstruction(),
+    },
     ...messages.map((entry, index) => {
       if (index !== messages.length - 1 || imageAttachments.length === 0) {
         return entry
@@ -65,15 +74,17 @@ function toOpenAIMessages(
 export function createOpenAIService({
   createClient = (apiKey, timeout, maxRetries) =>
     new OpenAI({ apiKey, timeout, maxRetries }),
-  getApiKey = () => process.env.OPENAI_API_KEY,
+  getApiKey = () => getRegistryCredential('openai'),
   getModelName = getConfiguredOpenAIModel,
   timeoutMs = DEFAULT_OPENAI_TIMEOUT_MS,
+  maxOutputTokenParameter = 'max_completion_tokens',
 } = {}) {
   async function generateOpenAIResponse(
     message,
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
+    { modelName, providerRouting } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('OpenAI message must be a non-empty string.')
@@ -87,7 +98,7 @@ export function createOpenAIService({
       )
     }
 
-    const model = getModelName()
+    const model = modelName ?? getModelName()
     if (typeof model !== 'string' || !model.trim()) {
       throw new OpenAIServiceError(
         'OpenAI model configuration is missing.',
@@ -106,6 +117,8 @@ export function createOpenAIService({
       const client = createClient(apiKey.trim(), timeoutMs, OPENAI_MAX_RETRIES)
       const response = await client.chat.completions.create({
         model: model.trim(),
+        [maxOutputTokenParameter]: MAX_OUTPUT_TOKENS,
+        ...(providerRouting ? { provider: providerRouting } : {}),
         messages: toOpenAIMessages(
           message,
           conversationHistory,
@@ -140,7 +153,7 @@ export function createOpenAIService({
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
-    { signal } = {},
+    { signal, modelName, providerRouting } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('OpenAI message must be a non-empty string.')
@@ -154,7 +167,7 @@ export function createOpenAIService({
       )
     }
 
-    const model = getModelName()
+    const model = modelName ?? getModelName()
     if (typeof model !== 'string' || !model.trim()) {
       throw new OpenAIServiceError(
         'OpenAI model configuration is missing.',
@@ -174,6 +187,8 @@ export function createOpenAIService({
       const stream = await client.chat.completions.create(
         {
           model: model.trim(),
+          [maxOutputTokenParameter]: MAX_OUTPUT_TOKENS,
+          ...(providerRouting ? { provider: providerRouting } : {}),
           messages: toOpenAIMessages(
             message,
             conversationHistory,

@@ -12,16 +12,39 @@ import {
   classifyMessageIntent,
   getImmediateReply,
 } from '../services/chatIntent.js'
+import {
+  buildClinicalRetrievalQuery,
+  buildClinicalInterviewState,
+  enforceClinicalFollowUpPolicy,
+  formatClinicalInterviewContext,
+  getEpisodeTransitionClarification,
+  getForcedClinicalAssessment,
+  getUrgentClinicalAssessment,
+  shouldForceClinicalAssessment,
+} from '../services/clinicalInterviewGuard.js'
 import { RAGServiceError } from '../services/rag/ragError.js'
-import { createEmbeddingService } from '../services/rag/embeddingService.js'
-import { createRetrievalService } from '../services/rag/retrievalService.js'
+import {
+  createEmbeddingService,
+  getConfiguredEmbeddingProviderName,
+} from '../services/rag/embeddingService.js'
+import {
+  createRetrievalService,
+  hasAnatomicalRegion,
+} from '../services/rag/retrievalService.js'
 import { mapSourceReferences } from '../services/rag/sourceReferences.js'
+import { resolveSelectableModel } from '../services/ai/openRouterModelDiscovery.js'
+import { getConfiguredOpenRouterModel } from '../services/ai/openRouterService.js'
+import {
+  MAX_CHAT_MESSAGE_CHARACTERS,
+  MAX_CONTEXT_HISTORY_CHARACTERS,
+} from '../services/ai/generationLimits.js'
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const ATTACHMENT_ONLY_MESSAGE =
   'Please review the attached orthopedic information.'
 const MAX_CONTEXT_MESSAGES = 20
+const MAX_INTERVIEW_HISTORY_MESSAGES = 100
 
 function clearUploadedFiles(files) {
   for (const file of files) {
@@ -41,6 +64,28 @@ function storedUserMessage(message, attachments) {
   return `${content}\n\nAttached files: ${filenames.join(', ')}`
 }
 
+function limitHistoryCharacters(history, maximumCharacters) {
+  let totalCharacters = 0
+  const limitedHistory = []
+
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const entry = history[index]
+    const content =
+      typeof entry?.message_content === 'string' ? entry.message_content : ''
+    if (totalCharacters + content.length > maximumCharacters) {
+      break
+    }
+    totalCharacters += content.length
+    limitedHistory.unshift(entry)
+  }
+
+  if (limitedHistory[0]?.role === 'assistant') {
+    limitedHistory.shift()
+  }
+
+  return limitedHistory
+}
+
 function writeSse(response, event, data) {
   response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 }
@@ -50,6 +95,8 @@ function getProviderFailureMetadata(error, provider) {
   const status = Number(cause?.status ?? cause?.statusCode)
   const causeMessage =
     typeof cause?.message === 'string' ? cause.message.toLowerCase() : ''
+  const causeCode = String(cause?.code ?? cause?.error?.code ?? '').toLowerCase()
+  const causeName = typeof cause?.name === 'string' ? cause.name : ''
   const upstreamCode =
     typeof cause?.code === 'string' &&
     /^[A-Z0-9_]{1,64}$/.test(cause.code)
@@ -57,25 +104,34 @@ function getProviderFailureMetadata(error, provider) {
       : undefined
   let upstreamCategory
 
-  if (provider.name === 'gemini' && status === 503) {
+  if (
+    status === 408 ||
+    status === 504 ||
+    /timeout/i.test(`${causeName} ${causeCode}`)
+  ) {
+    upstreamCategory = 'timeout'
+  } else if (status === 401 || status === 403) {
+    upstreamCategory = 'authentication'
+  } else if (status === 404) {
+    upstreamCategory = 'model_unavailable'
+  } else if (status === 503 || status >= 500) {
     upstreamCategory = 'service_unavailable'
-  } else if (provider.name === 'gemini' && status === 429) {
-    if (/quota|daily|spend|prepay|resource_exhausted/.test(causeMessage)) {
+  } else if (status === 429) {
+    if (
+      /quota|billing|insufficient[_ ]quota|daily|spend|prepay|credits|usage limit|resource_exhausted/.test(
+        `${causeMessage} ${causeCode}`,
+      )
+    ) {
       upstreamCategory = 'quota_or_billing_limit'
     } else if (
-      /rate.?limit|too many requests|requests per|tokens per/.test(causeMessage)
+      /rate.?limit|too many requests|requests per|tokens per/.test(
+        `${causeMessage} ${causeCode}`,
+      )
     ) {
       upstreamCategory = 'rate_limited'
     } else {
       upstreamCategory = 'rate_or_quota_limit'
     }
-  } else if (provider.name === 'groq' && status === 429) {
-    upstreamCategory =
-      error.code === 'GROQ_QUOTA_EXCEEDED'
-        ? 'quota_exceeded'
-        : 'rate_limited'
-  } else if (provider.name === 'groq' && status >= 500) {
-    upstreamCategory = 'service_unavailable'
   }
 
   return {
@@ -93,8 +149,15 @@ function getProviderRequestFailure(error) {
   const cause = error.cause
   const status = Number(cause?.status ?? cause?.statusCode)
   const causeName = typeof cause?.name === 'string' ? cause.name : ''
+  const causeCode = String(cause?.code ?? cause?.error?.code ?? '').toLowerCase()
+  const causeMessage =
+    typeof cause?.message === 'string' ? cause.message.toLowerCase() : ''
 
-  if (status === 408 || status === 504 || /timeout/i.test(causeName)) {
+  if (
+    status === 408 ||
+    status === 504 ||
+    /timeout/i.test(`${causeName} ${causeCode}`)
+  ) {
     return {
       statusCode: 504,
       message:
@@ -111,6 +174,30 @@ function getProviderRequestFailure(error) {
   }
 
   if (status === 429) {
+    if (
+      /quota|billing|insufficient[_ ]quota|daily|spend|prepay|credits|usage limit|resource_exhausted/.test(
+        `${causeMessage} ${causeCode}`,
+      )
+    ) {
+      return {
+        statusCode: 503,
+        message:
+          'The selected AI provider account has reached a usage quota or billing limit. Check the account limits before retrying.',
+      }
+    }
+
+    if (
+      /rate.?limit|too many requests|requests per|tokens per/.test(
+        `${causeMessage} ${causeCode}`,
+      )
+    ) {
+      return {
+        statusCode: 503,
+        message:
+          'The selected AI provider is rate-limited. Wait briefly before trying again.',
+      }
+    }
+
     return {
       statusCode: 503,
       message:
@@ -192,6 +279,67 @@ function getPublicChatFailure(error, provider) {
   }
 
   if (error instanceof AIProviderError) {
+    if (
+      provider.name === 'openrouter' ||
+      error.code.startsWith('OPENROUTER_')
+    ) {
+      if (error.code === 'OPENROUTER_API_KEY_MISSING') {
+        return {
+          statusCode: 503,
+          message:
+            'OpenRouter is not configured on the backend. Ask the service operator to configure it.',
+        }
+      }
+      if (error.code === 'OPENROUTER_MODEL_NOT_CONFIGURED') {
+        return {
+          statusCode: 503,
+          message: 'OpenRouter has no model configured on the backend.',
+        }
+      }
+      if (error.code === 'OPENROUTER_MODEL_NOT_FREE') {
+        return {
+          statusCode: 503,
+          message:
+            'OpenRouter is configured with a model that is not marked as a zero-cost variant. Check the backend model setting.',
+        }
+      }
+      if (error.code === 'OPENROUTER_CATALOG_UNAVAILABLE') {
+        return {
+          statusCode: 503,
+          message:
+            'OpenRouter model pricing could not be verified. Try again later; no paid model fallback is used.',
+        }
+      }
+      if (error.code === 'OPENROUTER_ROUTING_RESTRICTIONS_REQUIRED') {
+        return {
+          statusCode: 503,
+          message:
+            'OpenRouter privacy and zero-cost routing restrictions must remain enabled. No request was sent.',
+        }
+      }
+      if (error.code === 'OPENROUTER_PRIVACY_PROVIDER_UNAVAILABLE') {
+        return {
+          statusCode: 503,
+          message:
+            'No privacy-compatible OpenRouter endpoint was found for the selected model. The model itself may also be unavailable. No fallback was used; try again later or choose another provider.',
+        }
+      }
+      if (error.code === 'OPENROUTER_VISION_UNAVAILABLE') {
+        return { statusCode: 422, message: error.message }
+      }
+      if (
+        ['OPENROUTER_REQUEST_FAILED', 'OPENROUTER_INVALID_RESPONSE'].includes(
+          error.code,
+        )
+      ) {
+        console.error(
+          'Chat provider request failed.',
+          getProviderFailureMetadata(error, provider),
+        )
+        return getProviderRequestFailure(error)
+      }
+    }
+
     if (provider.name === 'groq') {
       if (error.code === 'GROQ_API_KEY_MISSING') {
         return {
@@ -308,6 +456,8 @@ function getPublicChatFailure(error, provider) {
     if (
       [
         'GEMINI_API_KEY_MISSING',
+        'GEMINI_TIMEOUT_INVALID',
+        'GEMINI_THINKING_LEVEL_INVALID',
         'OPENAI_CONFIGURATION_INVALID',
         'LLM_PROVIDER_UNSUPPORTED',
         'OLLAMA_CONNECTION_FAILED',
@@ -322,7 +472,13 @@ function getPublicChatFailure(error, provider) {
         message:
           provider.name === 'ollama'
             ? 'Ollama is unavailable. Check that the local service is running and its configured model is installed.'
-            : 'OrthoAI is unavailable right now. Please try again later.',
+            : [
+                  'GEMINI_TIMEOUT_INVALID',
+                  'GEMINI_THINKING_LEVEL_INVALID',
+                  'OPENAI_CONFIGURATION_INVALID',
+                ].includes(error.code)
+              ? `The selected ${provider.name} configuration is invalid. Check the backend settings.`
+              : 'OrthoAI is unavailable right now. Please try again later.',
       }
     }
 
@@ -365,8 +521,37 @@ function getPublicChatFailure(error, provider) {
   }
 }
 
-function resolveAISelection(body, defaultProvider, providerFactory) {
+function resolveAISelection(
+  body,
+  defaultProvider,
+  providerFactory,
+  selectedModel,
+) {
   const { aiMode, aiProvider } = body
+  if (selectedModel) {
+    const mode = typeof aiMode === 'string' ? aiMode.trim().toLowerCase() : ''
+    const requestedProvider =
+      typeof aiProvider === 'string' ? aiProvider.trim().toLowerCase() : ''
+    const selectedMode =
+      selectedModel.hosting === 'local' ? 'local' : 'cloud'
+    if (
+      (mode && mode !== selectedMode) ||
+      (requestedProvider && requestedProvider !== selectedModel.provider)
+    ) {
+      return { error: 'The selected model does not match the requested AI mode.' }
+    }
+    return {
+      provider: providerFactory(
+        selectedModel.provider,
+        selectedModel.modelId,
+        selectedModel.capabilities,
+      ),
+      model: selectedModel,
+    }
+  }
+  if (body.aiModelId !== undefined) {
+    return { error: 'The selected AI model is unavailable or not supported.' }
+  }
   if (aiMode === undefined && aiProvider === undefined) {
     return { provider: defaultProvider }
   }
@@ -384,7 +569,7 @@ function resolveAISelection(body, defaultProvider, providerFactory) {
 
   if (
     mode === 'cloud' &&
-    ['gemini', 'openai', 'groq'].includes(requestedProvider)
+    ['gemini', 'openai', 'groq', 'openrouter'].includes(requestedProvider)
   ) {
     return { provider: providerFactory(requestedProvider) }
   }
@@ -398,9 +583,14 @@ function resolveAISelection(body, defaultProvider, providerFactory) {
 export function createPostChatMessage(options = {}) {
   const repository = options.repository ?? conversationRepository
   const defaultProvider = options.provider ?? llmProvider
+  const resolveModelSelection =
+    options.resolveModelSelection ?? resolveSelectableModel
+  const getOpenRouterModel =
+    options.getOpenRouterModel ?? getConfiguredOpenRouterModel
   const providerFactory =
     options.createProvider ??
-    ((providerName) => createLLMProvider({ providerName }))
+    ((providerName, modelName, modelCapabilities) =>
+      createLLMProvider({ providerName, modelName, modelCapabilities }))
   const retrievalServiceCache = new Map()
   const recordTiming =
     options.onTiming ??
@@ -462,6 +652,12 @@ export function createPostChatMessage(options = {}) {
         })
       }
 
+      if (messageText.length > MAX_CHAT_MESSAGE_CHARACTERS) {
+        return response.status(413).json({
+          error: `Messages must be ${MAX_CHAT_MESSAGE_CHARACTERS} characters or fewer.`,
+        })
+      }
+
       if (
         authenticatedUser &&
         (typeof userId !== 'string' || !UUID_PATTERN.test(userId))
@@ -491,16 +687,49 @@ export function createPostChatMessage(options = {}) {
         })
       }
 
+      const requestBody = request.body ?? {}
+      const requestedMode =
+        typeof requestBody.aiMode === 'string'
+          ? requestBody.aiMode.trim().toLowerCase()
+          : ''
+      const requestedProvider =
+        typeof requestBody.aiProvider === 'string'
+          ? requestBody.aiProvider.trim().toLowerCase()
+          : ''
+      const implicitOpenRouterSelection =
+        requestBody.aiModelId === undefined &&
+        ((requestedMode === 'cloud' &&
+          requestedProvider === 'openrouter') ||
+          (requestBody.aiMode === undefined &&
+            requestBody.aiProvider === undefined &&
+            defaultProvider.name === 'openrouter'))
+      const modelSelectionId =
+        typeof requestBody.aiModelId === 'string'
+          ? requestBody.aiModelId.trim()
+          : implicitOpenRouterSelection
+            ? `openrouter:${getOpenRouterModel()}`
+            : null
+      const selectionBody =
+        implicitOpenRouterSelection && modelSelectionId
+          ? { ...requestBody, aiModelId: modelSelectionId }
+          : requestBody
       const aiSelection = resolveAISelection(
-        request.body ?? {},
+        selectionBody,
         defaultProvider,
         providerFactory,
+        modelSelectionId
+          ? await resolveModelSelection(modelSelectionId)
+          : null,
       )
       if (aiSelection.error) {
         return response.status(400).json({ error: aiSelection.error })
       }
       provider = aiSelection.provider
-      const retrieveRelevantChunks = getRetrieverForProvider(provider.name)
+      const retrieveRelevantChunks = getRetrieverForProvider(
+        provider.name === 'openrouter'
+          ? getConfiguredEmbeddingProviderName('gemini')
+          : provider.name,
+      )
 
       const attachments = await processUploadedAttachments(uploadedFiles)
       if (abortController.signal.aborted) {
@@ -550,16 +779,31 @@ export function createPostChatMessage(options = {}) {
       let conversationHistory = []
       if (conversationId) {
         const historyStartedAt = performance.now()
+        const historyLimit =
+          MAX_INTERVIEW_HISTORY_MESSAGES + (attachments.length > 0 ? 1 : 0)
         try {
           conversationHistory = userId
             ? await repository.getUserConversationMessages({
                 conversationId: currentConversationId,
                 userId,
+                limit: historyLimit,
               })
             : await repository.getGuestConversationMessages({
                 conversationId: currentConversationId,
                 guestSessionId,
+                limit: historyLimit,
               })
+          if (conversationHistory?.length >= historyLimit) {
+            conversationHistory = userId
+              ? await repository.getUserConversationMessages({
+                  conversationId: currentConversationId,
+                  userId,
+                })
+              : await repository.getGuestConversationMessages({
+                  conversationId: currentConversationId,
+                  guestSessionId,
+                })
+          }
         } finally {
           recordTiming(
             'conversation_history_lookup',
@@ -582,8 +826,9 @@ export function createPostChatMessage(options = {}) {
         attachments.length > 0
           ? conversationHistory.slice(0, -1)
           : conversationHistory
-      const generationHistory = recentGenerationHistory.slice(
-        -MAX_CONTEXT_MESSAGES,
+      const generationHistory = limitHistoryCharacters(
+        recentGenerationHistory.slice(-MAX_CONTEXT_MESSAGES),
+        MAX_CONTEXT_HISTORY_CHARACTERS,
       )
       const generateResponse =
         options.generateResponse
@@ -617,6 +862,18 @@ export function createPostChatMessage(options = {}) {
         })
       }
 
+      const stateHistory = [...conversationHistory]
+      const latestHistoryMessage = stateHistory.at(-1)
+      const currentMessageInHistory =
+        latestHistoryMessage?.role === 'user' &&
+        latestHistoryMessage.message_content?.trim() === promptMessage
+      if (!currentMessageInHistory) {
+        stateHistory.push({
+          role: 'user',
+          message_content: promptMessage,
+        })
+      }
+
       const intentStartedAt = performance.now()
       const intent = classifyMessageIntent({
         message: promptMessage,
@@ -629,15 +886,73 @@ export function createPostChatMessage(options = {}) {
         provider.name,
       )
       const immediateReply = getImmediateReply(intent)
+      const interviewState = buildClinicalInterviewState(stateHistory)
+      const urgentAssessment = getUrgentClinicalAssessment(
+        promptMessage,
+        stateHistory,
+      )
+      const episodeTransitionClarification =
+        getEpisodeTransitionClarification(promptMessage, stateHistory)
+      const directForcedAssessment =
+        intent === 'assessment' && !episodeTransitionClarification
+          ? getForcedClinicalAssessment(promptMessage, interviewState)
+          : null
+      const forcedAssessment = urgentAssessment ?? directForcedAssessment
+      const forceClinicalAssessment =
+        intent === 'assessment' &&
+        !forcedAssessment &&
+        !episodeTransitionClarification &&
+        shouldForceClinicalAssessment(promptMessage, interviewState)
+      const needsContinuitySummary =
+        interviewState.clinicalComplaint &&
+        ((intent === 'assessment' &&
+          interviewState.active &&
+          !interviewState.reportedSymptoms.includes(promptMessage) &&
+          !interviewState.resolvedSymptoms.includes(promptMessage)) ||
+          (recentGenerationHistory.length > generationHistory.length &&
+            (interviewState.reportedSymptoms.length > 1 ||
+              interviewState.questionsAsked.length > 0 ||
+              interviewState.confirmedAnswers.length > 0 ||
+              interviewState.confirmedNegativeSymptoms.length > 0 ||
+              interviewState.unknownInformation.length > 0 ||
+              interviewState.resolvedSymptoms.length > 0 ||
+              interviewState.corrections.length > 0)))
+      const interviewContext =
+        needsContinuitySummary
+          ? formatClinicalInterviewContext(interviewState)
+          : ''
+      const forceInstruction = forceClinicalAssessment
+        ? '[Application assessment guard: Stop routine questions now. Use the original complaint, confirmed answers, and latest corrections. If the reported facts support one leading orthopedic or musculoskeletal possibility, name it tentatively and explain exactly which reported facts make it plausible. Do not rank a condition by prevalence alone, including osteoarthritis. Mention no more than two alternatives, only when supported and useful. If the information is insufficient to identify a leading cause, do not force a diagnosis; say so plainly. Separate reported facts, confirmed negatives, and unknowns; do not treat unknowns as negative findings or introduce examination findings. Give relevant next steps and urgent-care guidance.]'
+        : ''
+      const providerMessage = [promptMessage, interviewContext, forceInstruction]
+        .filter(Boolean)
+        .join('\n\n')
+      const providerHistory =
+        interviewContext &&
+        generationHistory.at(-1)?.role === 'user' &&
+        generationHistory.at(-1)?.message_content?.trim() === promptMessage
+          ? generationHistory.slice(0, -1)
+          : generationHistory
       let retrievedReferences = []
-      let reply = immediateReply ?? ''
+      let reply =
+        forcedAssessment ??
+        immediateReply ??
+        episodeTransitionClarification ??
+        ''
 
-      if (!immediateReply) {
-        if (intent !== 'assessment' && provider.supportsRag) {
+      if (!reply) {
+        if (
+          provider.supportsRag &&
+          (intent !== 'assessment' || hasAnatomicalRegion(promptMessage))
+        ) {
           let results
           const ragStartedAt = performance.now()
           try {
-            results = await retrieveRelevantChunks(promptMessage)
+            const retrievalQuery = buildClinicalRetrievalQuery(
+              promptMessage,
+              interviewState,
+            )
+            results = await retrieveRelevantChunks(retrievalQuery)
           } catch (error) {
             if (error instanceof RAGServiceError) {
               throw error
@@ -668,11 +983,13 @@ export function createPostChatMessage(options = {}) {
 
         if (streamStarted) {
           const llmStartedAt = performance.now()
+          const validateClinicalResponse =
+            intent === 'assessment' && Boolean(interviewState.originalComplaint)
           try {
             let firstTokenRecorded = false
             const stream = streamResponse(
-              promptMessage,
-              generationHistory,
+              providerMessage,
+              providerHistory,
               retrievedReferences,
               attachments,
               { signal: abortController.signal },
@@ -697,7 +1014,9 @@ export function createPostChatMessage(options = {}) {
               }
               reply += chunk
               if (chunk) {
-                writeSse(response, 'token', { text: chunk })
+                if (!validateClinicalResponse) {
+                  writeSse(response, 'token', { text: chunk })
+                }
               }
             }
           } finally {
@@ -717,13 +1036,23 @@ export function createPostChatMessage(options = {}) {
               'LLM_STREAM_INVALID',
             )
           }
-          reply = reply.trim()
+          if (validateClinicalResponse) {
+            const validated = enforceClinicalFollowUpPolicy(
+              reply.trim(),
+              interviewState,
+              { assessmentDue: forceClinicalAssessment },
+            )
+            reply = validated.reply
+            writeSse(response, 'token', { text: reply })
+          } else {
+            reply = reply.trim()
+          }
         } else {
           const llmStartedAt = performance.now()
           try {
             reply = await generateResponse(
-              promptMessage,
-              generationHistory,
+              providerMessage,
+              providerHistory,
               retrievedReferences,
               attachments,
             )
@@ -733,6 +1062,14 @@ export function createPostChatMessage(options = {}) {
               performance.now() - llmStartedAt,
               provider.name,
             )
+          }
+          if (intent === 'assessment' && interviewState.originalComplaint) {
+            const validated = enforceClinicalFollowUpPolicy(
+              reply,
+              interviewState,
+              { assessmentDue: forceClinicalAssessment },
+            )
+            reply = validated.reply
           }
         }
       } else if (streamStarted) {

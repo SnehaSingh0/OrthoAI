@@ -60,6 +60,7 @@ export function conversationReducer(state, action) {
       }
     }
     case 'assistant-message-removed':
+    case 'user-message-removed':
       return {
         ...state,
         messages: state.messages.filter(

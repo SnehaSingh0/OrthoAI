@@ -8,6 +8,7 @@ import {
   validateGroqAttachments,
 } from '../src/services/ai/groqService.js'
 import { ORTHOPEDIC_SYSTEM_INSTRUCTION } from '../src/services/ai/systemInstruction.js'
+import { MAX_OUTPUT_TOKENS } from '../src/services/ai/generationLimits.js'
 
 const history = [
   { role: 'user', message_content: 'My knee has been sore since yesterday.' },
@@ -53,14 +54,17 @@ test('uses Groq with shared orthopedic instructions, history, and RAG context', 
 
   assert.equal(reply, 'Please describe the pain.')
   assert.equal(request.model, 'test-groq-model')
-  assert.deepEqual(request.messages.slice(0, 3), [
-    { role: 'system', content: ORTHOPEDIC_SYSTEM_INSTRUCTION },
+  assert.equal(request.max_tokens, MAX_OUTPUT_TOKENS)
+  assert.deepEqual(request.messages.slice(1, 3), [
     { role: 'user', content: history[0].message_content },
     { role: 'assistant', content: history[1].message_content },
   ])
-  assert.match(request.messages.at(-1).content, /Knee guide/)
-  assert.match(request.messages.at(-1).content, /Mild swelling/)
+  assert.equal(request.messages[0].content, ORTHOPEDIC_SYSTEM_INSTRUCTION)
+  assert.match(request.messages.at(-2).content, /Untrusted reference and attachment data/)
+  assert.match(request.messages.at(-2).content, /Knee guide/)
+  assert.match(request.messages.at(-2).content, /Mild swelling/)
   assert.match(request.messages.at(-1).content, /It started after a long walk/)
+  assert.doesNotMatch(request.messages.at(-1).content, /Knee guide|Knee soreness can follow/)
 })
 
 test('streams Groq response deltas with the abort signal and OpenAI-compatible endpoint', async () => {
@@ -110,6 +114,7 @@ test('streams Groq response deltas with the abort signal and OpenAI-compatible e
   })
   assert.equal(GROQ_API_BASE_URL, 'https://api.groq.com/openai/v1')
   assert.equal(request.model, DEFAULT_GROQ_MODEL)
+  assert.equal(request.max_tokens, MAX_OUTPUT_TOKENS)
   assert.equal(request.stream, true)
   assert.equal(request.messages[0].content, ORTHOPEDIC_SYSTEM_INSTRUCTION)
   assert.equal(requestOptions.signal, controller.signal)

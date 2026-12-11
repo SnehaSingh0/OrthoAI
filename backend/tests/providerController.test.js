@@ -17,8 +17,16 @@ function createResponse() {
   }
 }
 
+function createTestProviderController(options) {
+  return createProviderController({
+    isOpenRouterReady: () => false,
+    getModelCatalog: async () => [],
+    ...options,
+  })
+}
+
 test('reports provider availability without exposing model or endpoint details', async () => {
-  const controller = createProviderController({
+  const controller = createTestProviderController({
     configuredProvider: 'ollama',
     isGeminiReady: () => true,
     isOpenAIReady: () => true,
@@ -69,12 +77,20 @@ test('reports provider availability without exposing model or endpoint details',
         embeddingProfileAvailable: false,
         embeddingReason: 'embedding_model_not_installed',
       },
+      openrouter: {
+        available: false,
+        reason: 'not_configured',
+        status: 'not_configured',
+        embeddingProfileAvailable: false,
+        embeddingProvider: 'gemini',
+      },
     },
+    models: [],
   })
 })
 
 test('handles availability-check failures without blocking the endpoint', async () => {
-  const controller = createProviderController({
+  const controller = createTestProviderController({
     configuredProvider: 'gemini',
     isGeminiReady() {
       throw new Error('private configuration')
@@ -123,13 +139,21 @@ test('handles availability-check failures without blocking the endpoint', async 
         embeddingProfileAvailable: false,
         embeddingReason: 'service_unavailable',
       },
+      openrouter: {
+        available: false,
+        reason: 'not_configured',
+        status: 'not_configured',
+        embeddingProfileAvailable: false,
+        embeddingProvider: 'gemini',
+      },
     },
+    models: [],
   })
   assert.equal(JSON.stringify(response.body).includes('private'), false)
 })
 
 test('reports local chat and retrieval readiness separately', async () => {
-  const controller = createProviderController({
+  const controller = createTestProviderController({
     configuredProvider: 'gemini',
     isGeminiReady: () => true,
     isOpenAIReady: () => true,
@@ -159,8 +183,39 @@ test('reports local chat and retrieval readiness separately', async () => {
   })
 })
 
+test('exposes validated installed Ollama models only through the public catalogue', async () => {
+  let catalogStatuses
+  const controller = createTestProviderController({
+    configuredProvider: 'ollama',
+    async checkOllama() {
+      return {
+        available: false,
+        reason: 'model_not_installed',
+        serviceAvailable: true,
+        configuredModelAvailable: false,
+        installedModels: ['qwen2.5:7b-instruct-q4_K_M'],
+        embeddingModelAvailable: false,
+      }
+    },
+    async getModelCatalog({ providerStatuses }) {
+      catalogStatuses = providerStatuses
+      return []
+    },
+  })
+  const response = createResponse()
+
+  await controller.getProviderAvailability({}, response)
+
+  assert.equal(response.body.providers.ollama.available, true)
+  assert.equal(response.body.providers.ollama.reason, null)
+  assert.equal('installedModels' in response.body.providers.ollama, false)
+  assert.deepEqual(catalogStatuses.ollama.installedModels, [
+    'qwen2.5:7b-instruct-q4_K_M',
+  ])
+})
+
 test('reports Groq as unavailable until its explicitly configured RAG profile is indexed', async () => {
-  const controller = createProviderController({
+  const controller = createTestProviderController({
     configuredProvider: 'gemini',
     isGeminiReady: () => true,
     isOpenAIReady: () => false,
@@ -190,7 +245,7 @@ test('reports Groq as unavailable until its explicitly configured RAG profile is
 })
 
 test('reports Groq ready only when its configured RAG profile is indexed', async () => {
-  const controller = createProviderController({
+  const controller = createTestProviderController({
     configuredProvider: 'groq',
     isGeminiReady: () => true,
     isOpenAIReady: () => false,
@@ -217,7 +272,7 @@ test('reports Groq ready only when its configured RAG profile is indexed', async
 })
 
 test('does not report Groq ready when its RAG embedding provider is unconfigured', async () => {
-  const controller = createProviderController({
+  const controller = createTestProviderController({
     configuredProvider: 'gemini',
     isGeminiReady: () => false,
     isOpenAIReady: () => false,

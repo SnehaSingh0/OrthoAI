@@ -1,10 +1,18 @@
 import OpenAI from 'openai'
 import { AIProviderError } from './aiProviderError.js'
-import { buildConversationMessages } from './conversationFormatter.js'
-import { ORTHOPEDIC_SYSTEM_INSTRUCTION } from './systemInstruction.js'
+import {
+  getConfiguredModelId,
+  getRegistryCredential,
+  modelRegistry,
+} from './modelRegistry.js'
+import {
+  buildConversationMessages,
+  buildSystemInstruction,
+} from './conversationFormatter.js'
+import { MAX_OUTPUT_TOKENS } from './generationLimits.js'
 
 export const GROQ_API_BASE_URL = 'https://api.groq.com/openai/v1'
-export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-20b'
+export const DEFAULT_GROQ_MODEL = modelRegistry.providers.groq.defaultModelId
 
 const GROQ_MAX_RETRIES = 0
 const DEFAULT_GROQ_TIMEOUT_MS = 120000
@@ -17,11 +25,11 @@ export class GroqServiceError extends AIProviderError {
 }
 
 export function getConfiguredGroqModel() {
-  return process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL
+  return getConfiguredModelId('groq') ?? ''
 }
 
 export function isGroqConfigured() {
-  return Boolean(process.env.GROQ_API_KEY?.trim())
+  return Boolean(getRegistryCredential('groq'))
 }
 
 export function validateGroqAttachments(attachments = []) {
@@ -45,12 +53,12 @@ function toGroqMessages(
   attachments,
 ) {
   return [
-    { role: 'system', content: ORTHOPEDIC_SYSTEM_INSTRUCTION },
+    { role: 'system', content: buildSystemInstruction() },
     ...buildConversationMessages(
       message,
       conversationHistory,
-      retrievedReferences,
       attachments,
+      retrievedReferences,
     ),
   ]
 }
@@ -116,7 +124,7 @@ export function createGroqService({
       timeout,
       maxRetries,
     }),
-  getApiKey = () => process.env.GROQ_API_KEY,
+  getApiKey = () => getRegistryCredential('groq'),
   getModelName = getConfiguredGroqModel,
   timeoutMs = DEFAULT_GROQ_TIMEOUT_MS,
 } = {}) {
@@ -152,12 +160,14 @@ export function createGroqService({
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
+    { modelName } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('Groq message must be a non-empty string.')
     }
     validateGroqAttachments(attachments)
-    const { apiKey, model } = getRequestConfiguration()
+    const { apiKey } = getRequestConfiguration()
+    const model = modelName ?? getModelName()
 
     try {
       const client = createClient(
@@ -168,6 +178,7 @@ export function createGroqService({
       )
       const response = await client.chat.completions.create({
         model,
+        max_tokens: MAX_OUTPUT_TOKENS,
         messages: toGroqMessages(
           message,
           conversationHistory,
@@ -199,13 +210,14 @@ export function createGroqService({
     conversationHistory = [],
     retrievedReferences = [],
     attachments = [],
-    { signal } = {},
+    { signal, modelName } = {},
   ) {
     if (typeof message !== 'string' || !message.trim()) {
       throw new TypeError('Groq message must be a non-empty string.')
     }
     validateGroqAttachments(attachments)
-    const { apiKey, model } = getRequestConfiguration()
+    const { apiKey } = getRequestConfiguration()
+    const model = modelName ?? getModelName()
 
     try {
       const client = createClient(
@@ -217,6 +229,7 @@ export function createGroqService({
       const stream = await client.chat.completions.create(
         {
           model,
+          max_tokens: MAX_OUTPUT_TOKENS,
           messages: toGroqMessages(
             message,
             conversationHistory,

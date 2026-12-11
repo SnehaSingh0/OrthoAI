@@ -353,6 +353,8 @@ export function createKnowledgeRepository(database = pool) {
             kd.document_type,
             kd.source_url,
             kd.publisher,
+            kd.publication_date,
+            kd.document_version,
             (ce.embedding <=> $5::vector) AS cosine_distance
           FROM compatible_embeddings ce
           JOIN document_chunks dc ON dc.chunk_id = ce.chunk_id

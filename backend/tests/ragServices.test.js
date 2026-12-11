@@ -819,14 +819,16 @@ test('retrieves relevant chunks using the query embedding, limit, and threshold'
     repository: {
       async searchRelevantChunks(options) {
         calls.push(['search', options])
-        return [{ chunk_id: 'chunk-1' }]
+        return [{ chunk_id: 'chunk-1', document_title: 'Knee guide' }]
       },
     },
   })
 
   const result = await service.retrieveRelevantChunks('  knee pain  ')
 
-  assert.deepEqual(result, [{ chunk_id: 'chunk-1' }])
+  assert.deepEqual(result, [
+    { chunk_id: 'chunk-1', document_title: 'Knee guide' },
+  ])
   assert.deepEqual(calls, [
     ['embed', '  knee pain  '],
     [
@@ -837,7 +839,7 @@ test('retrieves relevant chunks using the query embedding, limit, and threshold'
         embeddingModel: 'model-v1',
         embeddingProfile: 'mock:model-v1:2d',
         embeddingDimensions: 2,
-        limit: 3,
+        limit: 9,
         maxCosineDistance: 0.3,
       },
     ],
@@ -847,6 +849,168 @@ test('retrieves relevant chunks using the query embedding, limit, and threshold'
     ['query_embedding', 'vector_search'],
   )
   assert.equal(timings.every(([, duration]) => duration >= 0), true)
+})
+
+test('excludes anatomically unrelated references for a specific symptom query', async () => {
+  const results = [
+    {
+      chunk_id: 'knee-reference',
+      document_title: 'Knee pain guide',
+      chunk_content: 'Pain around the patella may have several causes.',
+    },
+    {
+      chunk_id: 'wrist-reference',
+      document_title: 'Broken wrist care',
+      chunk_content: 'A wrist fracture can cause swelling and pain.',
+    },
+    {
+      chunk_id: 'shoulder-reference',
+      document_title: 'Frozen shoulder',
+      chunk_content: 'Shoulder stiffness can limit overhead movement.',
+    },
+    {
+      chunk_id: 'back-reference',
+      document_title: 'Back pain',
+      chunk_content: 'Lumbar pain may follow lifting.',
+    },
+    {
+      chunk_id: 'general-reference',
+      document_title: 'General joint care',
+      chunk_content: 'Persistent symptoms should be assessed by a clinician.',
+    },
+  ]
+  const service = createRetrievalService({
+    embeddings: {
+      async embedQuery() {
+        return {
+          model: 'mock:model-v1:2d',
+          provider: 'mock',
+          modelName: 'model-v1',
+          dimensions: 2,
+          values: [0.2, 0.4],
+        }
+      },
+    },
+    repository: {
+      async searchRelevantChunks() {
+        return results
+      },
+    },
+  })
+
+  assert.deepEqual(
+    await service.retrieveRelevantChunks('bilateral knee pain'),
+    [results[0], results[4]],
+  )
+})
+
+test('deduplicates exact and near-duplicate chunks without losing distinct sources', async () => {
+  const repeatedText =
+    'Knee pain can develop after a sudden increase in activity and may improve with relative rest, gentle movement, and a gradual return to usual activities. Seek care if symptoms are severe, worsening, or do not improve.'
+  const nearDuplicateText =
+    'Knee pain can develop after a sudden increase in activity and may often improve with relative rest, gentle movement, and a gradual return to usual activities. Seek care if symptoms are severe, worsening, or do not improve.'
+  const results = [
+    {
+      chunk_id: 'chunk-1',
+      document_id: 'document-1',
+      chunk_content: repeatedText,
+    },
+    {
+      chunk_id: 'chunk-2',
+      document_id: 'document-1',
+      chunk_content: repeatedText.toUpperCase(),
+    },
+    {
+      chunk_id: 'chunk-3',
+      document_id: 'document-1',
+      chunk_content: nearDuplicateText,
+    },
+    {
+      chunk_id: 'chunk-4',
+      document_id: 'document-2',
+      chunk_content: 'A distinct source discusses other knee symptoms and care.',
+    },
+  ]
+  let searchedLimit
+  const service = createRetrievalService({
+    limit: 2,
+    embeddings: {
+      async embedQuery() {
+        return {
+          model: 'mock:model-v1:2d',
+          provider: 'mock',
+          modelName: 'model-v1',
+          dimensions: 2,
+          values: [0.2, 0.4],
+        }
+      },
+    },
+    repository: {
+      async searchRelevantChunks({ limit }) {
+        searchedLimit = limit
+        return results
+      },
+    },
+  })
+
+  assert.deepEqual(
+    await service.retrieveRelevantChunks('joint discomfort'),
+    [results[0], results[3]],
+  )
+  assert.equal(searchedLimit, 6)
+})
+
+test('filters retrieved references across common orthopedic body regions', async (t) => {
+  const cases = [
+    ['shoulder stiffness', 'Wrist fracture', 'Shoulder mobility guide'],
+    ['lower back pain radiating down my leg', 'Wrist fracture', 'Back pain guide'],
+    ['neck pain', 'Elbow injury', 'Neck movement guide'],
+    ['wrist swelling', 'Hip arthritis', 'Wrist injury guide'],
+    ['hip pain', 'Ankle sprain', 'Hip mobility guide'],
+    ['ankle injury', 'Shoulder stiffness', 'Ankle injury guide'],
+    ['elbow pain', 'Back pain', 'Elbow movement guide'],
+    ['forearm tingling', 'Knee pain', 'Forearm nerve guide'],
+    ['foot pain', 'Frozen shoulder', 'Foot pain guide'],
+  ]
+
+  for (const [query, unrelatedTitle, relevantTitle] of cases) {
+    await t.test(query, async () => {
+      const candidates = [
+        {
+          document_title: unrelatedTitle,
+          chunk_content: `${unrelatedTitle} guidance.`,
+        },
+        {
+          document_title: relevantTitle,
+          chunk_content: `${relevantTitle} guidance.`,
+        },
+      ]
+      const service = createRetrievalService({
+        limit: 2,
+        embeddings: {
+          async embedQuery() {
+            return {
+              model: 'mock:model-v1:2d',
+              provider: 'mock',
+              modelName: 'model-v1',
+              dimensions: 2,
+              values: [0.2, 0.4],
+            }
+          },
+        },
+        repository: {
+          async searchRelevantChunks() {
+            return candidates
+          },
+        },
+      })
+
+      assert.deepEqual(
+        await service.retrieveRelevantChunks(query),
+        [candidates[1]],
+      )
+    })
+  }
 })
 
 test('skips empty retrieval queries without generating embeddings', async () => {
@@ -864,6 +1028,32 @@ test('skips empty retrieval queries without generating embeddings', async () => 
   })
 
   assert.deepEqual(await service.retrieveRelevantChunks('  '), [])
+})
+
+test('returns an empty result set when no chunks meet the search criteria', async () => {
+  const service = createRetrievalService({
+    embeddings: {
+      async embedQuery() {
+        return {
+          model: 'mock:model-v1:2d',
+          provider: 'mock',
+          modelName: 'model-v1',
+          dimensions: 2,
+          values: [0.2, 0.4],
+        }
+      },
+    },
+    repository: {
+      async searchRelevantChunks() {
+        return []
+      },
+    },
+  })
+
+  assert.deepEqual(
+    await service.retrieveRelevantChunks('general joint pain'),
+    [],
+  )
 })
 
 test('wraps embedding and repository errors instead of suppressing retrieval failures', async () => {

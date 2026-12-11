@@ -313,6 +313,8 @@ test('searches by exact profile and dimensions before calculating vector distanc
     document_type: 'pdf',
     source_url: 'https://example.org/files/knee%20care.pdf',
     publisher: 'Example Health',
+    publication_date: '2026-03-05',
+    document_version: 'review-2',
     cosine_distance: 0.18,
   }
   const fake = createDatabase({
@@ -335,6 +337,8 @@ test('searches by exact profile and dimensions before calculating vector distanc
   assert.equal(result[0].document_title, 'Knee Guide')
   assert.equal(result[0].source_url, 'https://example.org/files/knee%20care.pdf')
   assert.equal(result[0].publisher, 'Example Health')
+  assert.equal(result[0].publication_date, '2026-03-05')
+  assert.equal(result[0].document_version, 'review-2')
   assert.match(fake.poolCalls[0].sql, /embedding_profile = \$1/)
   assert.match(fake.poolCalls[0].sql, /embedding_dimensions = \$4/)
   assert.deepEqual(fake.poolCalls[0].values, [
@@ -349,6 +353,8 @@ test('searches by exact profile and dimensions before calculating vector distanc
   assert.match(fake.poolCalls[1].sql, /kd\.title AS document_title/)
   assert.match(fake.poolCalls[1].sql, /kd\.source_url/)
   assert.match(fake.poolCalls[1].sql, /kd\.publisher/)
+  assert.match(fake.poolCalls[1].sql, /kd\.publication_date/)
+  assert.match(fake.poolCalls[1].sql, /kd\.document_version/)
   assert.match(fake.poolCalls[1].sql, /<= \$6/)
   assert.match(fake.poolCalls[1].sql, /LIMIT \$7/)
   assert.deepEqual(fake.poolCalls[1].values, [

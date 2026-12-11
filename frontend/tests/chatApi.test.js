@@ -40,6 +40,7 @@ test('sends a guest message without a conversation ID and returns the new ID', a
     guestSessionId,
   })
   assert.equal(request.options.credentials, 'include')
+  assert.equal(request.options.headers['X-CSRF-Token'], undefined)
   assert.deepEqual(result, {
     reply: 'Try resting the joint.',
     conversationId,
@@ -95,6 +96,39 @@ test('sends the explicitly selected AI mode and provider with the chat request',
     guestSessionId,
     aiMode: 'local',
     aiProvider: 'ollama',
+  })
+})
+
+test('includes the selected catalogue model ID in chat requests', async () => {
+  const fakeFetch = createFetch({
+    reply: 'A brief response.',
+    conversationId,
+  })
+  const { sendChatMessage } = createChatApi({
+    baseUrl: 'http://localhost:5000',
+    fetchRequest: fakeFetch.fetchRequest,
+  })
+
+  await sendChatMessage(
+    'My knee hurts',
+    guestSessionId,
+    undefined,
+    false,
+    [],
+    {},
+    {
+      mode: 'cloud',
+      provider: 'openrouter',
+      modelId: 'openrouter:vendor/model:free',
+    },
+  )
+
+  assert.deepEqual(JSON.parse(fakeFetch.calls[0].options.body), {
+    message: 'My knee hurts',
+    guestSessionId,
+    aiMode: 'cloud',
+    aiProvider: 'openrouter',
+    aiModelId: 'openrouter:vendor/model:free',
   })
 })
 
@@ -281,9 +315,14 @@ test('fetches authenticated conversation messages without a guest ID', async () 
 
 test('sends authenticated chat messages with credentials and no guest ID', async () => {
   const fakeFetch = createFetch({ reply: 'Try resting.', conversationId })
+  let tokenRequests = 0
   const { sendChatMessage } = createChatApi({
     baseUrl: 'http://localhost:5000',
     fetchRequest: fakeFetch.fetchRequest,
+    async fetchCsrfToken() {
+      tokenRequests += 1
+      return 'test-session-csrf-token'
+    },
   })
 
   await sendChatMessage('My knee hurts', guestSessionId, undefined, true)
@@ -292,6 +331,44 @@ test('sends authenticated chat messages with credentials and no guest ID', async
     message: 'My knee hurts',
   })
   assert.equal(fakeFetch.calls[0].options.credentials, 'include')
+  assert.equal(
+    fakeFetch.calls[0].options.headers['X-CSRF-Token'],
+    'test-session-csrf-token',
+  )
+  assert.equal(tokenRequests, 1)
+})
+
+test('sends the CSRF token with authenticated multipart attachment requests', async () => {
+  const fakeFetch = createFetch({ reply: 'The report describes knee pain.', conversationId })
+  const file = new Blob(['A knee report.'], { type: 'text/plain' })
+  Object.defineProperty(file, 'name', { value: 'visit.txt' })
+  const { sendChatMessage } = createChatApi({
+    baseUrl: 'http://localhost:5000',
+    fetchRequest: fakeFetch.fetchRequest,
+    async fetchCsrfToken() {
+      return 'test-session-csrf-token'
+    },
+  })
+
+  await sendChatMessage(
+    'Could you review this report?',
+    guestSessionId,
+    undefined,
+    true,
+    [file],
+  )
+
+  const request = fakeFetch.calls[0]
+  assert.equal(request.options.credentials, 'include')
+  assert.equal(
+    request.options.headers['X-CSRF-Token'],
+    'test-session-csrf-token',
+  )
+  assert.equal(request.options.headers['Content-Type'], undefined)
+  assert.ok(request.options.body instanceof FormData)
+  assert.equal(request.options.body.get('message'), 'Could you review this report?')
+  assert.equal(request.options.body.has('guestSessionId'), false)
+  assert.equal(request.options.body.getAll('attachments')[0].name, 'visit.txt')
 })
 
 test('propagates cancellation and preserves AbortError for the caller', async () => {

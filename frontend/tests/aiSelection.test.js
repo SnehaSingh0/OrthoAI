@@ -33,6 +33,20 @@ test('persists valid Cloud and Local AI choices without storing credentials', ()
     provider: 'groq',
   })
 
+  saveAISelection(
+    {
+      mode: 'cloud',
+      provider: 'openrouter',
+      modelId: 'openrouter:vendor/model:free',
+    },
+    storage,
+  )
+  assert.deepEqual(getSavedAISelection(storage), {
+    mode: 'cloud',
+    provider: 'openrouter',
+    modelId: 'openrouter:vendor/model:free',
+  })
+
   saveAISelection({ mode: 'local', provider: 'ollama' }, storage)
   assert.deepEqual(getSavedAISelection(storage), {
     mode: 'local',

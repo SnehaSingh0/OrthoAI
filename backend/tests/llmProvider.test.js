@@ -131,6 +131,7 @@ test('selects OpenAI from LLM_PROVIDER using the registered adapter', () => {
       'ollama',
       'openai',
       'groq',
+      'openrouter',
     ])
   } finally {
     if (originalProvider === undefined) {
@@ -160,6 +161,52 @@ test('selects Groq from LLM_PROVIDER using the registered RAG-capable adapter', 
       process.env.LLM_PROVIDER = originalProvider
     }
   }
+})
+
+test('pins OpenRouter requests to the selected model with zero-price routing', async () => {
+  let requestOptions
+  const provider = createLLMProvider({
+    providerName: 'openrouter',
+    modelName: 'vendor/model:free',
+    providers: {
+      openrouter: {
+        async generateResponse(_message, _history, _references, _attachments, options) {
+          requestOptions = options
+          return 'OpenRouter reply.'
+        },
+        getModelName: () => 'default:model:free',
+        supportsRag: true,
+      },
+    },
+  })
+
+  assert.equal(await provider.generateResponse('question', [], [], [], {}), 'OpenRouter reply.')
+  assert.equal(requestOptions.modelName, 'vendor/model:free')
+  assert.deepEqual(requestOptions.providerRouting, {
+    allow_fallbacks: false,
+    max_price: { prompt: 0, completion: 0 },
+  })
+})
+
+test('rejects image attachments for selected OpenRouter models without image capability', () => {
+  const provider = createLLMProvider({
+    providerName: 'openrouter',
+    modelName: 'vendor/text-only:free',
+    modelCapabilities: ['text'],
+    providers: {
+      openrouter: {
+        async generateResponse() {
+          return 'OpenRouter reply.'
+        },
+        getModelName: () => 'default:model:free',
+      },
+    },
+  })
+
+  assert.throws(
+    () => provider.validateAttachments([{ kind: 'image' }]),
+    (error) => error.code === 'OPENROUTER_VISION_UNAVAILABLE',
+  )
 })
 
 test('rejects an unsupported provider configuration', () => {

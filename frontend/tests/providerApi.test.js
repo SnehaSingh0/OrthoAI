@@ -165,3 +165,65 @@ test('handles unavailable provider configuration without exposing internals', as
       !error.message.includes('private'),
   )
 })
+
+test('sanitizes backend catalogue models and strips credentials and endpoint details', async () => {
+  const api = createProviderApi({
+    baseUrl: 'http://localhost:5000',
+    async fetchRequest() {
+      return {
+        ok: true,
+        async json() {
+          return {
+            configuredProvider: 'openrouter',
+            supportsRequestSelection: true,
+            providers: {
+              openrouter: {
+                available: true,
+                status: 'configured',
+              },
+            },
+            models: [
+              {
+                id: 'openrouter:vendor/model:free',
+                name: 'Verified model\u0000',
+                provider: 'openrouter',
+                modelId: 'vendor/model:free',
+                hosting: 'hosted',
+                capabilities: ['text', 'unknown'],
+                supportsStreaming: true,
+                enabled: true,
+                available: true,
+                reason: null,
+                pricing: { status: 'verified_zero_cost', prompt: 0 },
+                credentialEnv: 'OPENROUTER_API_KEY',
+                apiKey: 'must-not-be-exposed',
+                baseUrl: 'https://private.example',
+              },
+            ],
+          }
+        },
+      }
+    },
+  })
+
+  const result = await api.fetchProviderAvailability()
+
+  assert.deepEqual(result.models, [
+    {
+      id: 'openrouter:vendor/model:free',
+      name: 'Verified model',
+      provider: 'openrouter',
+      modelId: 'vendor/model:free',
+      hosting: 'hosted',
+      capabilities: ['text'],
+      supportsStreaming: true,
+      enabled: true,
+      available: true,
+      reason: null,
+      pricing: { status: 'verified_zero_cost' },
+    },
+  ])
+  assert.equal(JSON.stringify(result).includes('must-not-be-exposed'), false)
+  assert.equal(JSON.stringify(result).includes('private.example'), false)
+  assert.equal(JSON.stringify(result).includes('OPENROUTER_API_KEY'), false)
+})

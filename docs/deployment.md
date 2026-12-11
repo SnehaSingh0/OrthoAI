@@ -133,13 +133,16 @@ the host's private environment settings.
 | `SESSION_SECRET` | Required private session signing secret. |
 | `DATABASE_URL` | Recommended Neon pooled PostgreSQL connection string. |
 | `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE` | Alternative to `DATABASE_URL`; use `PGSSLMODE=require` or `verify-full` with Neon. |
-| `LLM_PROVIDER` | Optional default chat provider: `groq`, `gemini`, `openai`, or `ollama`. |
+| `LLM_PROVIDER` | Optional default chat provider: `groq`, `gemini`, `openai`, `openrouter`, or `ollama`. |
 | `GROQ_API_KEY`, `GROQ_MODEL` | Groq chat configuration. |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Gemini chat and/or embedding configuration. |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | OpenAI chat and/or embedding configuration. |
-| `RAG_EMBEDDING_PROVIDER` | Required with Groq chat; separately selects `gemini`, `openai`, or `ollama`. |
+| `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Optional OpenRouter chat configuration. Keep credentials server-side. Public model discovery runs without credentials; inference requires the server-side API key. Only models with every published price field at zero, text-only output, and a chat-completions endpoint are marked zero-cost. |
+| `RAG_EMBEDDING_PROVIDER` | Required with Groq chat; separately selects `gemini`, `openai`, or `ollama`. Set to `gemini` on Render when selecting remote Ollama chat to keep the existing Gemini embeddings. |
 | `GEMINI_EMBEDDING_MODEL`, `OPENAI_EMBEDDING_MODEL`, `OLLAMA_EMBEDDING_MODEL` | Optional model selection for the matching embedding provider. |
-| `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_MS` | Only if the Ollama service is reachable from Render. A localhost URL on Render points to the Render container, not a developer's computer. |
+| `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_MS` | Ollama URL may be loopback or an HTTPS `trycloudflare.com` Quick Tunnel hostname. Remote access also requires `OLLAMA_PROXY_SECRET`; a localhost URL on Render points to the Render container. |
+| `OLLAMA_PROXY_SECRET` | Required on Render and EC2 for remote Ollama. Use the same randomly generated 32-byte value, encoded as 64 hexadecimal characters. Store it only in private environment settings. |
+| `OLLAMA_PROXY_PORT`, `OLLAMA_PROXY_MAX_BODY_BYTES` | EC2 proxy only; defaults are `11435` and `25165824` bytes (24 MiB). The proxy binds to `127.0.0.1` regardless of port. |
 | `RAG_EMBEDDING_BATCH_SIZE`, `RAG_CHUNK_SIZE`, `RAG_CHUNK_OVERLAP`, `RAG_TOP_K`, `RAG_MAX_COSINE_DISTANCE` | Optional RAG ingestion/retrieval tuning; existing defaults are retained. |
 
 Groq chat and RAG embeddings are separate. Groq readiness requires an explicit
@@ -148,6 +151,49 @@ There is no silent provider or embedding fallback. A Gemini/OpenAI embedding
 provider may incur usage charges; Ollama needs an independently reachable
 service and is generally not available from Render when configured to a local
 development URL.
+
+OpenRouter model discovery uses the unauthenticated public catalogue and is
+rechecked at runtime. A model must currently advertise zero for every published
+price field, text-only output, and a chat-completions endpoint; the application
+also requests no paid provider fallback and sets a zero maximum price.
+Free-model quotas and availability still vary, and model chat
+does not make the separately configured RAG embedding provider free. OpenRouter
+retrieval uses the existing configured RAG embedding profile (Gemini by
+default), which must already be indexed and available.
+
+When Ollama is reachable, installed chat models returned by `/api/tags` are
+added to the selectable catalogue. The selected model is checked against the
+current installed-model list when a chat request is made. The remote adapter
+accepts only HTTPS Quick Tunnel URLs and authenticates requests with the
+server-side `OLLAMA_PROXY_SECRET`; it does not expose that credential to the
+frontend. The EC2 proxy accepts only `GET /api/tags`, `POST /api/chat`, and
+`POST /api/show`, then forwards to Ollama on loopback. Keep Ollama's
+unauthenticated port closed to the public internet.
+
+### Temporary Cloudflare Quick Tunnel
+
+Quick Tunnels provide a temporary `trycloudflare.com` hostname without a
+custom domain. They are intended for testing, not production: the hostname
+changes when the tunnel restarts, there is no uptime guarantee, and Cloudflare
+documents a 200 in-flight-request limit and no Server-Sent Events support.
+OrthoAI's Ollama adapter consumes incremental NDJSON from the tunnel; verify
+incremental delivery end to end before relying on streaming. The browser-facing
+SSE stream is served by Render, not by the Quick Tunnel.
+
+Quick Tunnels do not provide Cloudflare Access service-token policies. The
+proxy's shared secret is therefore required for every request. Anyone who
+learns the temporary URL can reach the proxy, but requests without the secret
+are rejected. Do not treat the random hostname as authentication.
+
+For a temporary test, generate a secret outside the repository with
+`node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`.
+Set `OLLAMA_PROXY_SECRET` privately on EC2 and Render. On EC2, run
+`npm run ollama:proxy` from `backend`; start Cloudflare's Quick Tunnel to
+`http://127.0.0.1:11435`, then set Render's `OLLAMA_BASE_URL` to the generated
+HTTPS hostname. Set `RAG_EMBEDDING_PROVIDER=gemini` in Render so Ollama chat
+does not require or call an Ollama embedding model. When the tunnel hostname
+changes, update Render's `OLLAMA_BASE_URL`. Do not open inbound EC2 port
+`11434` or broaden SSH access.
 
 ## Performance, security, and free-tier behavior
 
@@ -163,6 +209,13 @@ development URL.
   attempts share a limit of 10 per IP per 15 minutes. These in-memory limits
   bound memory and are suitable only for the current single-instance setup;
   they reset on restart and are not shared across multiple instances.
+- Authenticated chat requires a session-bound CSRF token; guest chat remains
+  available without one. The frontend fetches a fresh token before each
+  authenticated chat request.
+- Retrieved references and extracted attachment text are sent as separately
+  labeled, untrusted user-context data, not appended to the system instruction
+  or patient complaint. These boundaries reduce prompt-injection risk but do
+  not guarantee that a model will always follow safety instructions.
 - JSON request bodies use Express's default 100 KB limit. Multipart attachment
   count and size are explicitly bounded and uploaded files are memory-only.
 - Database and provider errors are returned without credentials or raw

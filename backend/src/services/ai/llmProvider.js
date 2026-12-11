@@ -17,6 +17,10 @@ import {
   getConfiguredGroqModel,
   validateGroqAttachments,
 } from './groqService.js'
+import {
+  generateOpenRouterResponse,
+  getConfiguredOpenRouterModel,
+} from './openRouterService.js'
 
 const DEFAULT_PROVIDERS = {
   gemini: {
@@ -45,6 +49,12 @@ const DEFAULT_PROVIDERS = {
     getModelName: getConfiguredGroqModel,
     supportsRag: true,
   },
+  openrouter: {
+    generateResponse: generateOpenRouterResponse,
+    streamResponse: generateOpenRouterResponse.streamResponse,
+    getModelName: getConfiguredOpenRouterModel,
+    supportsRag: true,
+  },
 }
 
 export const SUPPORTED_PROVIDER_NAMES = Object.freeze(
@@ -54,6 +64,8 @@ export const SUPPORTED_PROVIDER_NAMES = Object.freeze(
 export function createLLMProvider({
   providerName = process.env.LLM_PROVIDER?.trim() || 'gemini',
   providers = DEFAULT_PROVIDERS,
+  modelName,
+  modelCapabilities,
 } = {}) {
   const name =
     typeof providerName === 'string' ? providerName.trim().toLowerCase() : ''
@@ -70,12 +82,65 @@ export function createLLMProvider({
     )
   }
 
+  const selectedModelName =
+    typeof modelName === 'string' && modelName.trim()
+      ? modelName.trim()
+      : selectedProvider.getModelName()
+  const requestOptions =
+    name === 'openrouter'
+      ? {
+          modelName: selectedModelName,
+          providerRouting: {
+            allow_fallbacks: false,
+            max_price: { prompt: 0, completion: 0 },
+          },
+        }
+      : modelName
+        ? { modelName: selectedModelName }
+        : null
+  const withRequestOptions = (method) => {
+    if (!method || !requestOptions) {
+      return method
+    }
+    return (...args) => {
+      const lastArgument = args.at(-1)
+      if (
+        args.length >= 5 &&
+        lastArgument &&
+        typeof lastArgument === 'object' &&
+        !Array.isArray(lastArgument)
+      ) {
+        args[args.length - 1] = { ...lastArgument, ...requestOptions }
+      } else {
+        args.push(requestOptions)
+      }
+      return method(...args)
+    }
+  }
+
   return {
     name,
-    generateResponse: selectedProvider.generateResponse,
-    streamResponse: selectedProvider.streamResponse,
-    validateAttachments: selectedProvider.validateAttachments,
-    getModelName: selectedProvider.getModelName,
+    generateResponse: withRequestOptions(selectedProvider.generateResponse),
+    streamResponse: withRequestOptions(selectedProvider.streamResponse),
+    validateAttachments(attachments = []) {
+      if (
+        name === 'openrouter' &&
+        Array.isArray(modelCapabilities) &&
+        !modelCapabilities.includes('image') &&
+        attachments.some((attachment) => attachment.kind === 'image')
+      ) {
+        throw new AIProviderError(
+          'The selected OpenRouter model cannot process images.',
+          'OPENROUTER_VISION_UNAVAILABLE',
+        )
+      }
+      if (typeof selectedProvider.validateAttachments === 'function') {
+        return selectedProvider.validateAttachments(attachments, {
+          modelName: selectedModelName,
+        })
+      }
+    },
+    getModelName: () => selectedModelName,
     supportsRag: selectedProvider.supportsRag === true,
   }
 }

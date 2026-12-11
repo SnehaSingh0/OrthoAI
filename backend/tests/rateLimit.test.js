@@ -60,3 +60,27 @@ test('keeps limits independent between client IPs', () => {
 
   assert.equal(nextCalls, 2)
 })
+
+test('shares the limit between requests with the same authenticated identity', () => {
+  let nextCalls = 0
+  const limit = createRateLimit({
+    windowMs: 10000,
+    maxRequests: 1,
+    keyGenerator: (request) => request.userId,
+  })
+
+  limit(
+    { ip: '203.0.113.1', userId: 'user-1' },
+    createResponse(),
+    () => nextCalls++,
+  )
+  const limitedResponse = createResponse()
+  limit(
+    { ip: '203.0.113.2', userId: 'user-1' },
+    limitedResponse,
+    () => nextCalls++,
+  )
+
+  assert.equal(nextCalls, 1)
+  assert.equal(limitedResponse.statusCode, 429)
+})

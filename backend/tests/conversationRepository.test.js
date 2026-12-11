@@ -265,6 +265,50 @@ test('rolls back assistant message when a source association fails', async () =>
   assert.equal(fake.wasReleased(), true)
 })
 
+test('logs a fixed message when rollback fails and preserves the operation error', async () => {
+  const operationError = new Error('source association failed')
+  const rollbackError = new Error(
+    'sensitive SQL and database connection details must not be logged',
+  )
+  const fake = createDatabase((sql) => {
+    if (sql.includes('INSERT INTO messages')) {
+      return { rows: [{ message_id: 'a0a80123-4567-489a-9abc-1234567890ab' }] }
+    }
+    if (sql.includes('INSERT INTO message_sources')) {
+      throw operationError
+    }
+    if (sql.trim() === 'ROLLBACK') {
+      throw rollbackError
+    }
+    return { rows: [] }
+  })
+  const repository = createConversationRepository(fake.database)
+  const loggedArguments = []
+  const originalConsoleError = console.error
+  console.error = (...args) => loggedArguments.push(args)
+
+  try {
+    await assert.rejects(
+      repository.saveAssistantMessage({
+        conversationId,
+        message: 'General guidance.',
+        provider: 'gemini',
+        modelName: 'configured-gemini-model',
+        sources: [{ chunk_id: 'b0a80123-4567-489a-9abc-1234567890ab' }],
+      }),
+      (error) => error === operationError,
+    )
+  } finally {
+    console.error = originalConsoleError
+  }
+
+  assert.equal(fake.clientCalls.at(-1).sql.trim(), 'ROLLBACK')
+  assert.equal(fake.wasReleased(), true)
+  assert.deepEqual(loggedArguments, [
+    ['Failed to roll back the conversation transaction.'],
+  ])
+})
+
 test('lists only the guest session conversations in newest-first order', async () => {
   const expectedRows = [
     {
@@ -445,6 +489,56 @@ test('returns no conversation when the guest-scoped lookup has no rows', async (
   })
 
   assert.equal(messages, null)
+})
+
+test('limits backend chat history before joining source rows', async () => {
+  const fake = createDatabase(
+    async () => ({ rows: [] }),
+    async () => ({ rows: [] }),
+  )
+  const repository = createConversationRepository(fake.database)
+
+  await repository.getGuestConversationMessages({
+    conversationId,
+    guestSessionId,
+    limit: 21,
+  })
+
+  assert.match(fake.poolCalls[0].sql, /WITH owned_conversation AS/)
+  assert.match(
+    fake.poolCalls[0].sql,
+    /WHERE conversation_id = \$1 AND guest_session_id = \$2/,
+  )
+  assert.match(
+    fake.poolCalls[0].sql,
+    /ORDER BY m\.created_at DESC, m\.message_id DESC\s+LIMIT \$3/,
+  )
+  assert.match(fake.poolCalls[0].sql, /LEFT JOIN message_sources/)
+  assert.deepEqual(fake.poolCalls[0].values, [
+    conversationId,
+    guestSessionId,
+    21,
+  ])
+})
+
+test('limits authenticated chat history within the owning user scope', async () => {
+  const fake = createDatabase(
+    async () => ({ rows: [] }),
+    async () => ({ rows: [] }),
+  )
+  const repository = createConversationRepository(fake.database)
+
+  await repository.getUserConversationMessages({
+    conversationId,
+    userId,
+    limit: 20,
+  })
+
+  assert.match(
+    fake.poolCalls[0].sql,
+    /WHERE conversation_id = \$1 AND user_id = \$2/,
+  )
+  assert.deepEqual(fake.poolCalls[0].values, [conversationId, userId, 20])
 })
 
 test('loads messages only for an authenticated user-owned conversation', async () => {

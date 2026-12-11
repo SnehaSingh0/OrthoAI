@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "providers": {
+    "gemini": {
+      "adapter": "gemini",
+      "hosting": "hosted",
+      "credentialEnv": "GEMINI_API_KEY",
+      "modelEnv": "GEMINI_MODEL",
+      "defaultModelId": "gemini-3.6-flash",
+      "enabled": true
+    },
+    "openai": {
+      "adapter": "openai",
+      "hosting": "hosted",
+      "credentialEnv": "OPENAI_API_KEY",
+      "modelEnv": "OPENAI_MODEL",
+      "defaultModelId": "gpt-6.1-terra",
+      "enabled": true
+    },
+    "groq": {
+      "adapter": "groq",
+      "hosting": "hosted",
+      "credentialEnv": "GROQ_API_KEY",
+      "modelEnv": "GROQ_MODEL",
+      "defaultModelId": "openai/gpt-oss-20b",
+      "enabled": true
+    },
+    "ollama": {
+      "adapter": "ollama",
+      "hosting": "local",
+      "modelEnv": "OLLAMA_MODEL",
+      "defaultModelId": "llama3.2",
+      "enabled": true
+    },
+    "openrouter": {
+      "adapter": "openrouter",
+      "hosting": "hosted",
+      "credentialEnv": "OPENROUTER_API_KEY",
+      "modelEnv": "OPENROUTER_MODEL",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "discovery": "openrouter-zero-priced-chat",
+      "defaultModelId": "google/gemma-4-26b-a4b-it:free",
+      "enabled": true
+    }
+  },
+  "models": [
+    {
+      "id": "gemini",
+      "name": "Gemini",
+      "provider": "gemini",
+      "modelId": "gemini-3.6-flash",
+      "capabilities": ["text", "image"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "unverified"
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "provider": "openai",
+      "modelId": "gpt-6.1-terra",
+      "capabilities": ["text", "image"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "unverified"
+    },
+    {
+      "id": "groq",
+      "name": "Groq",
+      "provider": "groq",
+      "modelId": "openai/gpt-oss-20b",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "unverified"
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama (configured model)",
+      "provider": "ollama",
+      "modelId": "llama3.2",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "local"
+    },
+    {
+      "id": "openrouter:recursive/flint-v1.1:free",
+      "name": "Recursive: Flint 1.1",
+      "provider": "openrouter",
+      "modelId": "recursive/flint-v1.1:free",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "catalog-zero-only"
+    },
+    {
+      "id": "openrouter:liquid/lfm-3-1.7b:free",
+      "name": "LiquidAI: LFM3-1.7B",
+      "provider": "openrouter",
+      "modelId": "liquid/lfm-3-1.7b:free",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "catalog-zero-only"
+    },
+    {
+      "id": "openrouter:particle-ai/particle-1:free",
+      "name": "Particle AI: Particle-1",
+      "provider": "openrouter",
+      "modelId": "particle-ai/particle-1:free",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "catalog-zero-only"
+    },
+    {
+      "id": "openrouter:nvidia/nemotron-3.5-super-vl:free",
+      "name": "NVIDIA: Nemotron 3.5 Super VL",
+      "provider": "openrouter",
+      "modelId": "nvidia/nemotron-3.5-super-vl:free",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "catalog-zero-only"
+    },
+    {
+      "id": "openrouter:nvidia/nemotron-3.5-lightning:free",
+      "name": "NVIDIA: Nemotron 3.5 Lightning",
+      "provider": "openrouter",
+      "modelId": "nvidia/nemotron-3.5-lightning:free",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "catalog-zero-only"
+    },
+    {
+      "id": "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",
+      "name": "NVIDIA: Nemotron 3 Ultra",
+      "provider": "openrouter",
+      "modelId": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "catalog-zero-only"
+    },
+    {
+      "id": "openrouter:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+      "name": "NVIDIA: Nemotron 3 Nano Omni",
+      "provider": "openrouter",
+      "modelId": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "catalog-zero-only"
+    },
+    {
+      "id": "openrouter:google/gemma-4-26b-a4b-it:free",
+      "name": "Google: Gemma 4 26B A4B",
+      "provider": "openrouter",
+      "modelId": "google/gemma-4-26b-a4b-it:free",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "catalog-zero-only"
+    },
+    {
+      "id": "openrouter:google/gemma-4-31b-it:free",
+      "name": "Google: Gemma 4 31B",
+      "provider": "openrouter",
+      "modelId": "google/gemma-4-31b-it:free",
+      "capabilities": ["text"],
+      "supportsStreaming": true,
+      "enabled": true,
+      "pricing": "catalog-zero-only"
+    }
+  ]
+}

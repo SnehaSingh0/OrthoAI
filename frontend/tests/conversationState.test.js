@@ -148,6 +148,26 @@ test('updates one streamed assistant message and removes it if streaming fails',
     type: 'assistant-message-streamed',
     message: streamingMessage,
   })
+
+  test('removes an optimistic user message when the server rejects it before acceptance', () => {
+    const pendingMessage = {
+      id: 'pending-user-message',
+      role: 'user',
+      content: 'My knee hurts.',
+    }
+    let state = createInitialConversationState()
+    state = conversationReducer(state, {
+      type: 'user-message-added',
+      message: pendingMessage,
+    })
+
+    state = conversationReducer(state, {
+      type: 'user-message-removed',
+      messageId: pendingMessage.id,
+    })
+
+    assert.deepEqual(state.messages, [])
+  })
   state = conversationReducer(state, {
     type: 'assistant-message-streamed',
     message: {

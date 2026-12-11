@@ -1,4 +1,5 @@
 import { sanitizeRuntimeProviderStatus } from './providerApi.js'
+import { authApi } from './authApi.js'
 
 const apiBaseUrl = import.meta.env?.VITE_API_BASE_URL
 
@@ -133,6 +134,7 @@ export function createChatApi({
   baseUrl = apiBaseUrl,
   fetchRequest = fetch,
   FormDataClass = globalThis.FormData,
+  fetchCsrfToken = () => authApi.fetchCsrfToken(),
 } = {}) {
   async function request(path, options, callbacks) {
     if (!baseUrl) {
@@ -203,10 +205,21 @@ export function createChatApi({
       if (aiSelection) {
         requestBody.aiMode = aiSelection.mode
         requestBody.aiProvider = aiSelection.provider
+        if (typeof aiSelection.modelId === 'string') {
+          requestBody.aiModelId = aiSelection.modelId
+        }
+      }
+
+      const csrfToken = isAuthenticated ? await fetchCsrfToken() : null
+      if (isAuthenticated && (typeof csrfToken !== 'string' || !csrfToken)) {
+        throw new Error('OrthoAI could not prepare a secure request. Please try again.')
       }
 
       let body
       let headers = { Accept: 'text/event-stream' }
+      if (csrfToken) {
+        headers['X-CSRF-Token'] = csrfToken
+      }
       if (attachments.length > 0) {
         if (typeof FormDataClass !== 'function') {
           throw new Error(
@@ -225,6 +238,7 @@ export function createChatApi({
         headers = {
           Accept: 'text/event-stream',
           'Content-Type': 'application/json',
+          ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
         }
       }
 
