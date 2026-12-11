@@ -27,6 +27,13 @@ const MODEL_UNAVAILABLE_REASONS = new Set([
   'model_unavailable',
   'disabled',
 ])
+const RAG_UNAVAILABLE_REASONS = new Set([
+  'configuration_invalid',
+  'embedding_model_not_installed',
+  'embedding_profile_unavailable',
+  'embedding_provider_not_configured',
+  'service_unavailable',
+])
 const MODEL_PRICING_STATUSES = new Set([
   'local',
   'unverified',
@@ -121,6 +128,35 @@ function sanitizeModel(model) {
   }
 }
 
+function sanitizeRagEmbeddingStatus(status) {
+  if (!status || typeof status.available !== 'boolean') {
+    return null
+  }
+
+  const provider = PROVIDER_IDS.has(status.provider) ? status.provider : null
+  const model =
+    typeof status.model === 'string' &&
+    /^[A-Za-z0-9~][A-Za-z0-9._:/~+-]{0,255}$/.test(status.model)
+      ? status.model
+      : null
+  const dimensions =
+    Number.isInteger(status.dimensions) && status.dimensions > 0
+      ? status.dimensions
+      : null
+
+  return {
+    provider,
+    model,
+    dimensions,
+    available: status.available,
+    reason: status.available
+      ? null
+      : RAG_UNAVAILABLE_REASONS.has(status.reason)
+        ? status.reason
+        : 'service_unavailable',
+  }
+}
+
 export function createProviderApi({
   baseUrl = apiBaseUrl,
   fetchRequest = fetch,
@@ -183,6 +219,7 @@ export function createProviderApi({
         configuredProvider: data.configuredProvider,
         supportsRequestSelection: data.supportsRequestSelection === true,
         providers,
+        ragEmbedding: sanitizeRagEmbeddingStatus(data.ragEmbedding),
         models: Array.isArray(data.models)
           ? data.models.map(sanitizeModel).filter(Boolean)
           : [],

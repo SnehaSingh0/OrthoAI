@@ -40,6 +40,18 @@ export function getConfiguredEmbeddingProviderName(
   return chatProvider === 'groq' ? '' : chatProvider
 }
 
+export function getConfiguredRagEmbeddingProviderName(
+  chatProviderName = process.env.LLM_PROVIDER?.trim() || 'gemini',
+) {
+  const chatProvider =
+    typeof chatProviderName === 'string'
+      ? chatProviderName.trim().toLowerCase()
+      : ''
+  return getConfiguredEmbeddingProviderName(
+    chatProvider === 'openrouter' ? 'gemini' : chatProvider,
+  )
+}
+
 function createDefaultEmbeddingProviders() {
   const providers = {}
   for (const [name, createProvider] of Object.entries(

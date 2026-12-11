@@ -287,6 +287,35 @@ export function createKnowledgeRepository(database = pool) {
       return result.rows[0]?.available === true
     },
 
+    async hasCompatibleEmbeddingProfile({
+      embeddingProvider,
+      embeddingModel,
+      embeddingProfile = null,
+      embeddingDimensions = null,
+    }) {
+      const result = await database.query(
+        `
+          SELECT EXISTS (
+            SELECT 1
+            FROM chunk_embeddings
+            WHERE embedding_provider = $1
+              AND embedding_model = $2
+              AND ($3::text IS NULL OR embedding_profile = $3)
+              AND ($4::integer IS NULL OR embedding_dimensions = $4)
+              AND embedding_dimensions > 0
+              AND vector_dims(embedding) = embedding_dimensions
+          ) AS available
+        `,
+        [
+          embeddingProvider,
+          embeddingModel,
+          embeddingProfile,
+          embeddingDimensions,
+        ],
+      )
+      return result.rows[0]?.available === true
+    },
+
     async searchRelevantChunks({
       embedding,
       embeddingProvider,

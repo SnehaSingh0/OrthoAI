@@ -7,8 +7,13 @@ import knowledgeRepository from '../repositories/knowledgeRepository.js'
 import {
   createEmbeddingService,
   getConfiguredEmbeddingProviderName,
+  getConfiguredRagEmbeddingProviderName,
   SUPPORTED_EMBEDDING_PROVIDER_NAMES,
 } from '../services/rag/embeddingService.js'
+import {
+  DEFAULT_GEMINI_EMBEDDING_DIMENSIONS,
+  DEFAULT_GEMINI_EMBEDDING_MODEL,
+} from '../services/rag/geminiEmbeddingProvider.js'
 import { getConfiguredOllamaEmbeddingModel } from '../services/rag/ollamaEmbeddingProvider.js'
 import { getPublicModelCatalog } from '../services/ai/publicModelCatalog.js'
 import { isOpenRouterConfigured } from '../services/ai/openRouterService.js'
@@ -68,6 +73,12 @@ export function createProviderController({
   isOpenRouterReady = isOpenRouterConfigured,
   getModelCatalog = getPublicModelCatalog,
   checkOllama = checkOllamaAvailability,
+  getRagEmbeddingProviderName = () =>
+    getConfiguredRagEmbeddingProviderName(configuredProvider),
+  getRagEmbeddingModelInfo = (providerName) =>
+    createEmbeddingService({ providerName }).getModelInfo(),
+  checkRagEmbeddingProfile = (profile) =>
+    knowledgeRepository.hasCompatibleEmbeddingProfile(profile),
   checkOllamaEmbeddingProfile = async () =>
     knowledgeRepository.hasEmbeddingProfile({
       embeddingProvider: 'ollama',
@@ -131,6 +142,13 @@ export function createProviderController({
       let ollamaStatus
       let ollamaEmbeddingProfileAvailable = false
       let ollamaEmbeddingProfileCheckFailed = false
+      let ragEmbedding = {
+        provider: null,
+        model: null,
+        dimensions: null,
+        available: false,
+        reason: 'embedding_provider_not_configured',
+      }
 
       try {
         geminiAvailable = isGeminiReady()
@@ -176,6 +194,80 @@ export function createProviderController({
         } catch {
           ollamaEmbeddingProfileAvailable = false
           ollamaEmbeddingProfileCheckFailed = true
+        }
+      }
+
+      try {
+        const embeddingProviderName = getRagEmbeddingProviderName()
+        if (
+          !SUPPORTED_EMBEDDING_PROVIDER_NAMES.includes(
+            embeddingProviderName,
+          )
+        ) {
+          ragEmbedding = {
+            ...ragEmbedding,
+            reason: embeddingProviderName
+              ? 'configuration_invalid'
+              : 'embedding_provider_not_configured',
+          }
+        } else {
+          const modelInfo = getRagEmbeddingModelInfo(embeddingProviderName)
+          const model = modelInfo?.model ?? null
+          const dimensions =
+            modelInfo?.dimensions ??
+            (embeddingProviderName === 'gemini' &&
+            model === DEFAULT_GEMINI_EMBEDDING_MODEL
+              ? DEFAULT_GEMINI_EMBEDDING_DIMENSIONS
+              : null)
+          const embeddingProfile =
+            modelInfo?.embeddingModel ??
+            (embeddingProviderName === 'gemini' && model
+              ? `gemini:${model}`
+              : null)
+          ragEmbedding = {
+            provider: embeddingProviderName,
+            model,
+            dimensions,
+            available: false,
+            reason: 'service_unavailable',
+          }
+
+          if (!modelInfo?.provider || !model) {
+            ragEmbedding.reason = 'configuration_invalid'
+          } else if (
+            (embeddingProviderName === 'gemini' && !geminiAvailable) ||
+            (embeddingProviderName === 'openai' && !openaiAvailable)
+          ) {
+            ragEmbedding.reason = 'embedding_provider_not_configured'
+          } else if (
+            embeddingProviderName === 'ollama' &&
+            !ollamaStatus.serviceAvailable
+          ) {
+            ragEmbedding.reason = 'service_unavailable'
+          } else if (
+            embeddingProviderName === 'ollama' &&
+            !ollamaStatus.embeddingModelAvailable
+          ) {
+            ragEmbedding.reason = 'embedding_model_not_installed'
+          } else {
+            const profileAvailable =
+              (await checkRagEmbeddingProfile({
+                embeddingProvider: embeddingProviderName,
+                embeddingModel: model,
+                embeddingProfile,
+                embeddingDimensions: dimensions,
+              })) === true
+            ragEmbedding.available = profileAvailable
+            ragEmbedding.reason = profileAvailable
+              ? null
+              : 'embedding_profile_unavailable'
+          }
+        }
+      } catch {
+        ragEmbedding = {
+          ...ragEmbedding,
+          available: false,
+          reason: 'service_unavailable',
         }
       }
 
@@ -348,6 +440,7 @@ export function createProviderController({
         configuredProvider,
         supportsRequestSelection: true,
         providers,
+        ragEmbedding,
         models,
       })
     },

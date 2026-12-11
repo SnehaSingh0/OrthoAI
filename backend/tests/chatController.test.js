@@ -395,6 +395,7 @@ test('routes each selected AI mode to its matching provider and retriever', asyn
             return []
           }
         },
+        getRagEmbeddingProviderName: (providerName) => providerName,
         repository: {
           async prepareGuestMessage() {
             return conversationId
@@ -578,7 +579,7 @@ test('rejects invalid AI mode selections before database access', async () => {
   assert.equal(databaseOperations, 0)
 })
 
-test('does not fall back to a cloud embedding provider when Local retrieval is unavailable', async () => {
+test('uses configured Gemini retrieval with local Ollama chat and reports profile failure accurately', async () => {
   const providerSelections = []
   let cloudGenerationCalled = false
   const localProvider = {
@@ -601,7 +602,7 @@ test('does not fall back to a cloud embedding provider when Local retrieval is u
       return localProvider
     },
     getRetrieverForProvider(providerName) {
-      assert.equal(providerName, 'ollama')
+      assert.equal(providerName, 'gemini')
       return async () => {
         throw new RAGServiceError(
           'No compatible embeddings.',
@@ -609,6 +610,7 @@ test('does not fall back to a cloud embedding provider when Local retrieval is u
         )
       }
     },
+    getRagEmbeddingProviderName: () => 'gemini',
     repository: {
       async prepareGuestMessage() {
         return conversationId
@@ -634,9 +636,74 @@ test('does not fall back to a cloud embedding provider when Local retrieval is u
   )
 
   assert.equal(response.statusCode, 503)
-  assert.match(response.body.error, /No cloud embedding provider was used/)
+  assert.equal(
+    response.body.error,
+    'No compatible Gemini embedding profile is indexed for the configured RAG model.',
+  )
   assert.deepEqual(providerSelections, ['ollama'])
   assert.equal(cloudGenerationCalled, false)
+})
+
+test('requires an explicit RAG provider for Groq through the real resolver path', async () => {
+  const originalRagProvider = process.env.RAG_EMBEDDING_PROVIDER
+  const originalChatProvider = process.env.LLM_PROVIDER
+
+  try {
+    delete process.env.RAG_EMBEDDING_PROVIDER
+    process.env.LLM_PROVIDER = 'groq'
+
+    const groqProvider = {
+      name: 'groq',
+      supportsRag: true,
+      getModelName: () => 'test-groq-model',
+      async generateResponse() {
+        assert.fail('Generation must not proceed without an RAG provider.')
+      },
+    }
+    const handler = createPostChatMessage({
+      provider: groqProvider,
+      createProvider: () => groqProvider,
+      repository: {
+        async prepareGuestMessage() {
+          return conversationId
+        },
+        async getGuestConversationMessages() {
+          return []
+        },
+      },
+      onTiming() {},
+    })
+    const response = createResponse()
+
+    await handler(
+      {
+        body: {
+          message: 'What causes knee pain?',
+          guestSessionId,
+          aiMode: 'cloud',
+          aiProvider: 'groq',
+        },
+      },
+      response,
+    )
+
+    assert.equal(response.statusCode, 503)
+    assert.equal(
+      response.body.error,
+      'Groq chat requires RAG_EMBEDDING_PROVIDER to select a supported embedding provider.',
+    )
+  } finally {
+    if (originalRagProvider === undefined) {
+      delete process.env.RAG_EMBEDDING_PROVIDER
+    } else {
+      process.env.RAG_EMBEDDING_PROVIDER = originalRagProvider
+    }
+    if (originalChatProvider === undefined) {
+      delete process.env.LLM_PROVIDER
+    } else {
+      process.env.LLM_PROVIDER = originalChatProvider
+    }
+  }
 })
 
 test('rejects missing guest session, malformed conversation, and invalid messages', async (t) => {
@@ -1782,6 +1849,11 @@ test('ignores request-supplied providers and uses configured Gemini', async () =
 test('returns a safe retrieval error and does not generate without RAG results', async () => {
   const events = []
   const handler = createPostChatMessage({
+    provider: {
+      name: 'gemini',
+      supportsRag: true,
+      getModelName: () => 'test-gemini-model',
+    },
     repository: {
       async prepareGuestMessage() {
         events.push('user-persisted')
@@ -1824,7 +1896,8 @@ test('returns a safe retrieval error and does not generate without RAG results',
 
   assert.equal(response.statusCode, 503)
   assert.deepEqual(response.body, {
-    error: 'Knowledge retrieval is temporarily unavailable. Please try again later.',
+    error:
+      'Knowledge retrieval with Gemini embeddings is temporarily unavailable.',
   })
   assert.equal(events[0], 'user-persisted')
   assert.equal(events.some((event) => Array.isArray(event) && event[0] === 'generate'), false)
@@ -1876,8 +1949,63 @@ test('reports an unavailable embedding profile without exposing implementation d
   assert.equal(response.statusCode, 503)
   assert.deepEqual(response.body, {
     error:
-      'No compatible knowledge embeddings are available for the configured provider. Please contact the service operator.',
+      'No compatible OpenAI embedding profile is indexed for the configured RAG model.',
   })
+})
+
+test('reports the configured embedding provider and reason without leaking provider details', async () => {
+  const providerError = Object.assign(
+    new Error('private credential configuration'),
+    { code: 'EMBEDDING_API_KEY_MISSING' },
+  )
+  const handler = createPostChatMessage({
+    provider: {
+      name: 'ollama',
+      supportsRag: true,
+      getModelName: () => 'granite4:3b',
+    },
+    getRagEmbeddingProviderName: () => 'gemini',
+    repository: {
+      async prepareGuestMessage() {
+        return conversationId
+      },
+      async getGuestConversationMessages() {
+        return [
+          {
+            role: 'user',
+            message_content: 'What could be causing my knee pain?',
+          },
+        ]
+      },
+    },
+    async retrieveRelevantChunks() {
+      throw new RAGServiceError(
+        'private retrieval detail',
+        'RAG_RETRIEVAL_FAILED',
+        { cause: providerError },
+      )
+    },
+    async generateResponse() {
+      assert.fail('Chat generation must not continue after retrieval failure.')
+    },
+  })
+  const response = createResponse()
+
+  await handler(
+    {
+      body: {
+        message: 'What could be causing my knee pain?',
+        guestSessionId,
+      },
+    },
+    response,
+  )
+
+  assert.equal(response.statusCode, 503)
+  assert.deepEqual(response.body, {
+    error: 'Gemini embedding credentials are not configured.',
+  })
+  assert.equal(JSON.stringify(response.body).includes('private'), false)
 })
 
 test('creates an authenticated conversation using the session user', async () => {

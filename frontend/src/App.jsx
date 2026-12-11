@@ -19,6 +19,7 @@ import {
 } from './services/chatApi.js'
 import { getOrCreateGuestSessionId } from './services/guestSession.js'
 import { fetchProviderAvailability } from './services/providerApi.js'
+import { getRagReadinessWarning } from './services/ragReadiness.js'
 import {
   getDefaultAISelection,
   getSavedAISelection,
@@ -234,7 +235,10 @@ function App() {
       .then((availability) => {
         if (isCurrent) {
           setConfiguredProvider(availability.configuredProvider)
-          setProviderAvailability(availability.providers)
+          setProviderAvailability({
+            ...availability.providers,
+            ragEmbedding: availability.ragEmbedding,
+          })
           setModelCatalog(availability.models)
           setProviderSelectionStatus(
             availability.supportsRequestSelection ? 'supported' : 'unsupported',
@@ -793,6 +797,9 @@ function App() {
       model.hosting ===
       (activeAISelection?.mode === 'local' ? 'local' : 'hosted'),
   )
+  const ragReadinessWarning = getRagReadinessWarning(
+    providerAvailability?.ragEmbedding,
+  )
   const selectedModel =
     activeModelChoices.find(
       (model) => model.id === activeAISelection?.modelId,
@@ -1076,14 +1083,11 @@ function App() {
               {chatError}
             </p>
           )}
-          {activeAISelection?.mode === 'local' &&
-            providerAvailability?.ollama?.available &&
-            !providerAvailability.ollama.embeddingProfileAvailable && (
-              <p className="ai-mode-warning" role="status">
-                Local orthopedic retrieval is unavailable. No cloud embedding
-                fallback will be used.
-              </p>
-            )}
+          {ragReadinessWarning && (
+            <p className="ai-mode-warning" role="status">
+              {ragReadinessWarning}
+            </p>
+          )}
           <MessageComposer
             key={`${authState.status}:${authState.user?.user_id ?? 'guest'}`}
             isSubmitting={isChatBusy}

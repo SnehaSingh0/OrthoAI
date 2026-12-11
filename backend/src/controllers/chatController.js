@@ -25,7 +25,7 @@ import {
 import { RAGServiceError } from '../services/rag/ragError.js'
 import {
   createEmbeddingService,
-  getConfiguredEmbeddingProviderName,
+  getConfiguredRagEmbeddingProviderName,
 } from '../services/rag/embeddingService.js'
 import {
   createRetrievalService,
@@ -227,7 +227,11 @@ function getProviderRequestFailure(error) {
   }
 }
 
-function getPublicChatFailure(error, provider) {
+function getPublicChatFailure(
+  error,
+  provider,
+  getRagEmbeddingProviderName = getConfiguredRagEmbeddingProviderName,
+) {
   function groqStatus(status) {
     return { provider: 'groq', status }
   }
@@ -241,19 +245,16 @@ function getPublicChatFailure(error, provider) {
       return {
         statusCode: 503,
         message:
-          'Groq requires RAG_EMBEDDING_PROVIDER to select an existing embedding provider. No provider fallback was used.',
+          'Groq chat requires RAG_EMBEDDING_PROVIDER to select a supported embedding provider.',
         providerStatus: groqStatus('temporarily_unavailable'),
       }
     }
     if (error.code === 'RAG_EMBEDDING_PROFILE_UNAVAILABLE') {
       return {
         statusCode: 503,
-        message:
-          provider.name === 'ollama'
-            ? 'Local orthopedic retrieval is unavailable because no compatible Ollama embedding profile is indexed. No cloud embedding provider was used.'
-            : provider.name === 'groq'
-              ? 'No compatible knowledge embeddings are indexed for the configured RAG_EMBEDDING_PROVIDER. No provider fallback was used.'
-              : 'No compatible knowledge embeddings are available for the configured provider. Please contact the service operator.',
+        message: getEmbeddingProfileFailureMessage(
+          getRagEmbeddingProviderName(provider.name),
+        ),
         ...(provider.name === 'groq'
           ? {
               providerStatus: groqStatus('temporarily_unavailable'),
@@ -263,7 +264,10 @@ function getPublicChatFailure(error, provider) {
     }
     return {
       statusCode: 503,
-      message: 'Knowledge retrieval is temporarily unavailable. Please try again later.',
+      message: getRagFailureMessage(
+        error,
+        getRagEmbeddingProviderName(provider.name),
+      ),
     }
   }
 
@@ -521,6 +525,83 @@ function getPublicChatFailure(error, provider) {
   }
 }
 
+function getEmbeddingProfileFailureMessage(embeddingProviderName) {
+  const providerLabels = {
+    gemini: 'Gemini',
+    openai: 'OpenAI',
+    ollama: 'Ollama',
+  }
+  const providerLabel = providerLabels[embeddingProviderName]
+  if (providerLabel) {
+    return `No compatible ${providerLabel} embedding profile is indexed for the configured RAG model.`
+  }
+  return embeddingProviderName
+    ? 'No compatible embedding profile is indexed for the configured RAG provider.'
+    : 'RAG_EMBEDDING_PROVIDER is not configured, so no embedding profile can be selected.'
+}
+
+function getRagFailureMessage(error, embeddingProviderName) {
+  const providerLabels = {
+    gemini: 'Gemini',
+    openai: 'OpenAI',
+    ollama: 'Ollama',
+  }
+  const providerLabel = providerLabels[embeddingProviderName]
+  const causeCodes = [
+    error.code,
+    error.cause?.code,
+    error.cause?.cause?.code,
+  ]
+  const hasCauseCode = (...codes) =>
+    codes.some((code) => causeCodes.includes(code))
+
+  if (hasCauseCode('EMBEDDING_API_KEY_MISSING')) {
+    return `${providerLabel ?? 'Configured'} embedding credentials are not configured.`
+  }
+  if (hasCauseCode('OLLAMA_EMBEDDING_MODEL_NOT_CONFIGURED')) {
+    return `No ${providerLabel ?? 'configured'} embedding model is configured.`
+  }
+  if (hasCauseCode('OLLAMA_EMBEDDING_MODEL_NOT_FOUND')) {
+    return `The configured ${providerLabel ?? 'embedding'} model is not installed.`
+  }
+  if (
+    hasCauseCode(
+      'OLLAMA_EMBEDDING_CONFIGURATION_INVALID',
+      'INVALID_EMBEDDING_CONFIGURATION',
+    )
+  ) {
+    return `${providerLabel ?? 'Configured'} embedding configuration is invalid.`
+  }
+  if (
+    hasCauseCode('EMBEDDING_DIMENSION_MISMATCH') ||
+    error.code === 'RAG_EMBEDDING_PROFILE_INVALID'
+  ) {
+    return `${providerLabel ?? 'Configured'} embedding dimensions or profile metadata are invalid.`
+  }
+  if (hasCauseCode('OLLAMA_EMBEDDING_TIMEOUT')) {
+    return `${providerLabel ?? 'Configured'} embedding request timed out.`
+  }
+  if (hasCauseCode('OLLAMA_EMBEDDING_UNAVAILABLE')) {
+    return `${providerLabel ?? 'Configured'} embedding service is unavailable.`
+  }
+  if (
+    hasCauseCode(
+      'EMBEDDING_REQUEST_FAILED',
+      'OLLAMA_EMBEDDING_REQUEST_FAILED',
+    )
+  ) {
+    return `${providerLabel ?? 'Configured'} embeddings could not process the retrieval query.`
+  }
+  if (hasCauseCode('EMBEDDING_PROVIDER_UNAVAILABLE')) {
+    return `${providerLabel ?? 'Configured'} embedding provider is not configured.`
+  }
+  return providerLabel
+    ? `Knowledge retrieval with ${providerLabel} embeddings is temporarily unavailable.`
+    : embeddingProviderName
+      ? 'The configured RAG embedding provider is unsupported.'
+      : 'RAG_EMBEDDING_PROVIDER is not configured, so knowledge retrieval is unavailable.'
+}
+
 function resolveAISelection(
   body,
   defaultProvider,
@@ -592,6 +673,9 @@ export function createPostChatMessage(options = {}) {
     ((providerName, modelName, modelCapabilities) =>
       createLLMProvider({ providerName, modelName, modelCapabilities }))
   const retrievalServiceCache = new Map()
+  const getRagEmbeddingProviderName =
+    options.getRagEmbeddingProviderName ??
+    getConfiguredRagEmbeddingProviderName
   const recordTiming =
     options.onTiming ??
     ((stage, durationMs, providerName = defaultProvider.name) => {
@@ -725,10 +809,14 @@ export function createPostChatMessage(options = {}) {
         return response.status(400).json({ error: aiSelection.error })
       }
       provider = aiSelection.provider
+      const ragEmbeddingProviderName =
+        getRagEmbeddingProviderName(provider.name)
+      const retrieverProviderName =
+        provider.name === 'groq' && !ragEmbeddingProviderName
+          ? provider.name
+          : ragEmbeddingProviderName
       const retrieveRelevantChunks = getRetrieverForProvider(
-        provider.name === 'openrouter'
-          ? getConfiguredEmbeddingProviderName('gemini')
-          : provider.name,
+        retrieverProviderName,
       )
 
       const attachments = await processUploadedAttachments(uploadedFiles)
@@ -1123,7 +1211,11 @@ export function createPostChatMessage(options = {}) {
       if (abortController.signal.aborted) {
         return
       }
-      const failure = getPublicChatFailure(error, provider)
+      const failure = getPublicChatFailure(
+        error,
+        provider,
+        getRagEmbeddingProviderName,
+      )
       if (response.headersSent) {
         if (!response.destroyed && !response.writableEnded) {
           writeSse(response, 'error', {

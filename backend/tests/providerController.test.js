@@ -21,6 +21,14 @@ function createTestProviderController(options) {
   return createProviderController({
     isOpenRouterReady: () => false,
     getModelCatalog: async () => [],
+    getRagEmbeddingProviderName: () => '',
+    getRagEmbeddingModelInfo: () => ({
+      provider: null,
+      model: null,
+      dimensions: null,
+      embeddingModel: null,
+    }),
+    checkRagEmbeddingProfile: async () => false,
     ...options,
   })
 }
@@ -85,6 +93,13 @@ test('reports provider availability without exposing model or endpoint details',
         embeddingProvider: 'gemini',
       },
     },
+    ragEmbedding: {
+      provider: null,
+      model: null,
+      dimensions: null,
+      available: false,
+      reason: 'embedding_provider_not_configured',
+    },
     models: [],
   })
 })
@@ -147,6 +162,13 @@ test('handles availability-check failures without blocking the endpoint', async 
         embeddingProvider: 'gemini',
       },
     },
+    ragEmbedding: {
+      provider: null,
+      model: null,
+      dimensions: null,
+      available: false,
+      reason: 'embedding_provider_not_configured',
+    },
     models: [],
   })
   assert.equal(JSON.stringify(response.body).includes('private'), false)
@@ -202,6 +224,7 @@ test('exposes validated installed Ollama models only through the public catalogu
       return []
     },
   })
+
   const response = createResponse()
 
   await controller.getProviderAvailability({}, response)
@@ -212,6 +235,133 @@ test('exposes validated installed Ollama models only through the public catalogu
   assert.deepEqual(catalogStatuses.ollama.installedModels, [
     'qwen2.5:7b-instruct-q4_K_M',
   ])
+})
+
+test('reports Gemini RAG ready without an installed Ollama embedding model', async () => {
+  let checkedProfile
+  const controller = createTestProviderController({
+    configuredProvider: 'ollama',
+    isGeminiReady: () => true,
+    getRagEmbeddingProviderName: () => 'gemini',
+    getRagEmbeddingModelInfo: () => ({
+      provider: 'gemini',
+      model: 'gemini-embedding-001',
+      dimensions: null,
+      embeddingModel: null,
+    }),
+    async checkOllama() {
+      return {
+        available: true,
+        serviceAvailable: true,
+        configuredModelAvailable: true,
+        installedModels: ['granite4:3b', 'qwen3:4b'],
+        embeddingModelAvailable: false,
+      }
+    },
+    async checkOllamaEmbeddingProfile() {
+      assert.fail('Ollama profile must not be required for Gemini RAG.')
+    },
+    async checkRagEmbeddingProfile(profile) {
+      checkedProfile = profile
+      return true
+    },
+  })
+  const response = createResponse()
+
+  await controller.getProviderAvailability({}, response)
+
+  assert.equal(response.body.providers.ollama.available, true)
+  assert.equal(response.body.providers.ollama.embeddingModelAvailable, false)
+  assert.deepEqual(response.body.ragEmbedding, {
+    provider: 'gemini',
+    model: 'gemini-embedding-001',
+    dimensions: 3072,
+    available: true,
+    reason: null,
+  })
+  assert.deepEqual(checkedProfile, {
+    embeddingProvider: 'gemini',
+    embeddingModel: 'gemini-embedding-001',
+    embeddingProfile: 'gemini:gemini-embedding-001',
+    embeddingDimensions: 3072,
+  })
+})
+
+test('reports Gemini RAG unavailable when its configured profile is not indexed', async () => {
+  const controller = createTestProviderController({
+    configuredProvider: 'ollama',
+    isGeminiReady: () => true,
+    getRagEmbeddingProviderName: () => 'gemini',
+    getRagEmbeddingModelInfo: () => ({
+      provider: 'gemini',
+      model: 'gemini-embedding-001',
+      dimensions: null,
+      embeddingModel: null,
+    }),
+    async checkOllama() {
+      return {
+        available: true,
+        serviceAvailable: true,
+        embeddingModelAvailable: false,
+      }
+    },
+    async checkRagEmbeddingProfile(profile) {
+      assert.equal(profile.embeddingProvider, 'gemini')
+      assert.equal(profile.embeddingModel, 'gemini-embedding-001')
+      assert.equal(profile.embeddingDimensions, 3072)
+      return false
+    },
+  })
+  const response = createResponse()
+
+  await controller.getProviderAvailability({}, response)
+
+  assert.deepEqual(response.body.ragEmbedding, {
+    provider: 'gemini',
+    model: 'gemini-embedding-001',
+    dimensions: 3072,
+    available: false,
+    reason: 'embedding_profile_unavailable',
+  })
+})
+
+test('reports explicitly configured Ollama embeddings independently of chat readiness', async () => {
+  const controller = createTestProviderController({
+    configuredProvider: 'ollama',
+    getRagEmbeddingProviderName: () => 'ollama',
+    getRagEmbeddingModelInfo: () => ({
+      provider: 'ollama',
+      model: 'nomic-embed-text',
+      dimensions: null,
+      embeddingModel: null,
+    }),
+    async checkOllama() {
+      return {
+        available: true,
+        serviceAvailable: true,
+        embeddingModelAvailable: true,
+      }
+    },
+    async checkOllamaEmbeddingProfile() {
+      return true
+    },
+    async checkRagEmbeddingProfile(profile) {
+      assert.deepEqual(profile, {
+        embeddingProvider: 'ollama',
+        embeddingModel: 'nomic-embed-text',
+        embeddingProfile: null,
+        embeddingDimensions: null,
+      })
+      return true
+    },
+  })
+  const response = createResponse()
+
+  await controller.getProviderAvailability({}, response)
+
+  assert.equal(response.body.providers.ollama.available, true)
+  assert.equal(response.body.ragEmbedding.available, true)
+  assert.equal(response.body.ragEmbedding.provider, 'ollama')
 })
 
 test('reports Groq as unavailable until its explicitly configured RAG profile is indexed', async () => {

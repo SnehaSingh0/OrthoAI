@@ -61,6 +61,35 @@ test('stores chunks and provider embeddings transactionally without writing lega
     },
   })
 
+  test('checks the exact RAG embedding profile, dimensions, and vector consistency', async () => {
+    const fake = createDatabase({
+      poolQuery(sql) {
+        assert.match(sql, /embedding_provider = \$1/)
+        assert.match(sql, /embedding_model = \$2/)
+        assert.match(sql, /embedding_profile = \$3/)
+        assert.match(sql, /embedding_dimensions = \$4/)
+        assert.match(sql, /vector_dims\(embedding\) = embedding_dimensions/)
+        return { rows: [{ available: true }] }
+      },
+    })
+    const repository = createKnowledgeRepository(fake.database)
+
+    const available = await repository.hasCompatibleEmbeddingProfile({
+      embeddingProvider: 'gemini',
+      embeddingModel: 'gemini-embedding-001',
+      embeddingProfile: 'gemini:gemini-embedding-001',
+      embeddingDimensions: 3072,
+    })
+
+    assert.equal(available, true)
+    assert.deepEqual(fake.poolCalls[0].values, [
+      'gemini',
+      'gemini-embedding-001',
+      'gemini:gemini-embedding-001',
+      3072,
+    ])
+  })
+
   test('checks for an existing provider embedding profile without writing data', async () => {
     const fake = createDatabase({
       poolQuery(sql) {

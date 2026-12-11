@@ -5,6 +5,7 @@ import {
 } from './embeddingProvider.js'
 
 export const DEFAULT_GEMINI_EMBEDDING_MODEL = 'gemini-embedding-001'
+export const DEFAULT_GEMINI_EMBEDDING_DIMENSIONS = 3072
 
 export function createGeminiEmbeddingProvider({
   createClient = (apiKey) => new GoogleGenAI({ apiKey }),
