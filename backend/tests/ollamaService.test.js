@@ -325,6 +325,130 @@ test('uses the Ollama-specific output token limit and permits the assessment bud
   assert.equal(requestBodies[1].keep_alive, undefined)
 })
 
+test('logs sanitized metrics from a successful non-streaming response', async () => {
+  const loggedMetrics = []
+  let requestBody
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'granite4:3b',
+    maxOutputTokens: 192,
+    onGenerationMetrics: (metrics) => loggedMetrics.push(metrics),
+    async fetchImpl(_url, options) {
+      requestBody = JSON.parse(options.body)
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            message: { content: 'private response text' },
+            prompt_eval_count: 81,
+            prompt_eval_duration: 1200000,
+            eval_count: 12,
+            eval_duration: 3400000,
+            total_duration: 4600000,
+          }
+        },
+      }
+    },
+  })
+
+  const reply = await service('private patient prompt')
+
+  assert.equal(reply, 'private response text')
+  assert.equal(requestBody.options.num_predict, 192)
+  assert.equal(loggedMetrics.length, 1)
+  const { requestDurationMs, ...loggedFields } = loggedMetrics[0]
+  assert.equal(Number.isFinite(requestDurationMs), true)
+  assert.deepEqual(loggedFields, {
+    provider: 'ollama',
+    model: 'granite4:3b',
+    numPredict: 192,
+    promptEvalCount: 81,
+    promptEvalDurationNs: 1200000,
+    evalCount: 12,
+    evalDurationNs: 3400000,
+    totalDurationNs: 4600000,
+  })
+  assert.doesNotMatch(
+    JSON.stringify(loggedMetrics),
+    /private patient prompt|private response text/i,
+  )
+})
+
+test('preserves a successful non-streaming response when telemetry throws', async () => {
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    onGenerationMetrics() {
+      throw new Error('telemetry failure')
+    },
+    async fetchImpl() {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { message: { content: 'Successful response.' } }
+        },
+      }
+    },
+  })
+
+  assert.equal(await service('A question.'), 'Successful response.')
+})
+
+test('preserves generation errors when telemetry throws', async () => {
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    onGenerationMetrics() {
+      throw new Error('telemetry failure')
+    },
+    async fetchImpl() {
+      throw new Error('upstream failure')
+    },
+  })
+
+  await assert.rejects(
+    service('A question.'),
+    (error) =>
+      error instanceof OllamaServiceError &&
+      error.code === 'OLLAMA_CONNECTION_FAILED',
+  )
+})
+
+test('omits absent and malformed optional Ollama generation metrics', async () => {
+  const loggedMetrics = []
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    onGenerationMetrics: (metrics) => loggedMetrics.push(metrics),
+    async fetchImpl() {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            message: { content: 'Response.' },
+            prompt_eval_count: -1,
+            eval_count: 1.5,
+            eval_duration: Number.MAX_SAFE_INTEGER + 1,
+          }
+        },
+      }
+    },
+  })
+
+  await service('A question.')
+
+  assert.equal(loggedMetrics.length, 1)
+  assert.deepEqual(Object.keys(loggedMetrics[0]).sort(), [
+    'model',
+    'numPredict',
+    'provider',
+    'requestDurationMs',
+  ])
+})
+
 test('sends authenticated remote inspection and chat requests without following redirects', async () => {
   const requests = []
   const service = createOllamaService({
@@ -643,6 +767,241 @@ test('keeps an explicit normal stream completion successful', async () => {
   }
 
   assert.deepEqual(chunks, ['Complete response.'])
+})
+
+test('logs Ollama completion metrics from a successful stream without response text', async () => {
+  const loggedMetrics = []
+  let requestBody
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'granite4:3b',
+    maxOutputTokens: 192,
+    onGenerationMetrics: (metrics) => loggedMetrics.push(metrics),
+    async fetchImpl(_url, options) {
+      requestBody = JSON.parse(options.body)
+      return createNdjsonResponse([
+        {
+          message: { content: 'private response text' },
+          done: false,
+        },
+        {
+          message: { content: '' },
+          done: true,
+          prompt_eval_count: 95,
+          prompt_eval_duration: 2100000,
+          eval_count: 8,
+          eval_duration: 1800000,
+          total_duration: 3900000,
+        },
+      ])
+    },
+  })
+  const chunks = []
+
+  for await (const chunk of service.streamResponse('private patient prompt')) {
+    chunks.push(chunk)
+  }
+
+  assert.deepEqual(chunks, ['private response text'])
+  assert.equal(requestBody.options.num_predict, 192)
+  assert.equal(loggedMetrics.length, 1)
+  const { requestDurationMs, ...loggedFields } = loggedMetrics[0]
+  assert.equal(Number.isFinite(requestDurationMs), true)
+  assert.deepEqual(loggedFields, {
+    provider: 'ollama',
+    model: 'granite4:3b',
+    numPredict: 192,
+    promptEvalCount: 95,
+    promptEvalDurationNs: 2100000,
+    evalCount: 8,
+    evalDurationNs: 1800000,
+    totalDurationNs: 3900000,
+    streamCompleted: true,
+  })
+  assert.doesNotMatch(
+    JSON.stringify(loggedMetrics),
+    /private patient prompt|private response text/i,
+  )
+})
+
+test('preserves streamed responses and cleanup when telemetry throws', async () => {
+  let responseBody
+  let abortListener
+  let listenerRemoved = false
+  const externalSignal = {
+    aborted: false,
+    addEventListener(_type, listener) {
+      abortListener = listener
+    },
+    removeEventListener(_type, listener) {
+      listenerRemoved = listener === abortListener
+    },
+  }
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    onGenerationMetrics() {
+      throw new Error('telemetry failure')
+    },
+    async fetchImpl() {
+      const response = createNdjsonResponse([
+        { message: { content: 'Successful streamed response.' }, done: false },
+        { message: { content: '' }, done: true },
+      ])
+      responseBody = response.body
+      return response
+    },
+  })
+  const chunks = []
+
+  for await (const chunk of service.streamResponse(
+    'A question.',
+    [],
+    [],
+    [],
+    { signal: externalSignal },
+  )) {
+    chunks.push(chunk)
+  }
+
+  assert.deepEqual(chunks, ['Successful streamed response.'])
+  assert.equal(responseBody.locked, false)
+  assert.equal(listenerRemoved, true)
+})
+
+test('preserves cancellation and stream cleanup when telemetry throws', async () => {
+  const externalController = new AbortController()
+  let responseBody
+  let abortListener
+  let listenerRemoved = false
+  const externalSignal = {
+    get aborted() {
+      return externalController.signal.aborted
+    },
+    addEventListener(type, listener, options) {
+      abortListener = listener
+      externalController.signal.addEventListener(type, listener, options)
+    },
+    removeEventListener(type, listener) {
+      listenerRemoved = listener === abortListener
+      externalController.signal.removeEventListener(type, listener)
+    },
+  }
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    onGenerationMetrics() {
+      throw new Error('telemetry failure')
+    },
+    async fetchImpl(_url, { signal }) {
+      const encoder = new TextEncoder()
+      responseBody = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              '{"message":{"content":"Partial response."},"done":false}\n',
+            ),
+          )
+          signal.addEventListener(
+            'abort',
+            () => {
+              const error = new Error('aborted')
+              error.name = 'AbortError'
+              controller.error(error)
+            },
+            { once: true },
+          )
+        },
+      })
+      return { ok: true, status: 200, body: responseBody }
+    },
+  })
+  const iterator = service
+    .streamResponse('A question.', [], [], [], { signal: externalSignal })
+    [Symbol.asyncIterator]()
+
+  assert.deepEqual(await iterator.next(), {
+    done: false,
+    value: 'Partial response.',
+  })
+  externalController.abort()
+  await assert.rejects(iterator.next(), (error) => error.name === 'AbortError')
+
+  assert.equal(responseBody.locked, false)
+  assert.equal(listenerRemoved, true)
+})
+
+test('logs incomplete streams without inventing terminal Ollama metrics', async () => {
+  const loggedMetrics = []
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    onGenerationMetrics: (metrics) => loggedMetrics.push(metrics),
+    async fetchImpl() {
+      return createNdjsonResponse([
+        { message: { content: 'Partial response.' }, done: false },
+      ])
+    },
+  })
+
+  const chunks = []
+  await assert.rejects(async () => {
+    for await (const _chunk of service.streamResponse('A question.')) {
+      chunks.push(_chunk)
+    }
+  })
+
+  assert.deepEqual(chunks, ['Partial response.'])
+  assert.equal(loggedMetrics.length, 1)
+  assert.equal(loggedMetrics[0].streamCompleted, false)
+  assert.equal(loggedMetrics[0].model, 'test-model')
+  assert.equal(loggedMetrics[0].numPredict, 256)
+  const hasResponseMetrics = Object.keys(loggedMetrics[0]).some(
+    (key) => key.endsWith('Count') || key.endsWith('DurationNs'),
+  )
+  assert.equal(
+    hasResponseMetrics,
+    false,
+  )
+})
+
+test('omits malformed metrics from a valid Ollama stream completion record', async () => {
+  const loggedMetrics = []
+  const service = createOllamaService({
+    getBaseUrl: () => 'http://127.0.0.1:11434',
+    getModelName: () => 'test-model',
+    onGenerationMetrics: (metrics) => loggedMetrics.push(metrics),
+    async fetchImpl() {
+      return createNdjsonResponse([
+        { message: { content: 'Response.' }, done: false },
+        {
+          message: { content: '' },
+          done: true,
+          prompt_eval_count: 'unknown',
+          prompt_eval_duration: -1,
+          eval_count: 2.5,
+          eval_duration: {},
+          total_duration: Number.MAX_SAFE_INTEGER + 1,
+        },
+      ])
+    },
+  })
+
+  const chunks = []
+  for await (const chunk of service.streamResponse('A question.')) {
+    chunks.push(chunk)
+  }
+
+  assert.deepEqual(chunks, ['Response.'])
+  assert.equal(loggedMetrics.length, 1)
+  assert.equal(loggedMetrics[0].streamCompleted, true)
+  const hasResponseMetrics = Object.keys(loggedMetrics[0]).some(
+    (key) => key.endsWith('Count') || key.endsWith('DurationNs'),
+  )
+  assert.equal(
+    hasResponseMetrics,
+    false,
+  )
 })
 
 test('preserves user cancellation during Ollama streaming', async () => {

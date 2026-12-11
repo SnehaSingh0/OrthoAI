@@ -198,6 +198,57 @@ function getOllamaMaxOutputTokens(requestedLimit, configuredLimit) {
 const OLLAMA_MODEL_NAME_PATTERN =
   /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$/
 
+function getOptionalOllamaMetric(response, field) {
+  const value = response?.[field]
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function createOllamaGenerationMetrics({
+  model,
+  numPredict,
+  response,
+  requestDurationMs,
+  streamCompleted,
+}) {
+  const safeModel =
+    typeof model === 'string' && OLLAMA_MODEL_NAME_PATTERN.test(model)
+      ? model
+      : 'unknown'
+  const metrics = {
+    provider: 'ollama',
+    model: safeModel,
+    numPredict,
+    requestDurationMs: Math.round(requestDurationMs * 10) / 10,
+  }
+  const responseMetrics = [
+    ['promptEvalCount', 'prompt_eval_count'],
+    ['promptEvalDurationNs', 'prompt_eval_duration'],
+    ['evalCount', 'eval_count'],
+    ['evalDurationNs', 'eval_duration'],
+    ['totalDurationNs', 'total_duration'],
+  ]
+
+  for (const [metricName, responseField] of responseMetrics) {
+    const value = getOptionalOllamaMetric(response, responseField)
+    if (value !== undefined) {
+      metrics[metricName] = value
+    }
+  }
+  if (typeof streamCompleted === 'boolean') {
+    metrics.streamCompleted = streamCompleted
+  }
+
+  return metrics
+}
+
+function emitOllamaGenerationMetrics(onGenerationMetrics, metrics) {
+  try {
+    onGenerationMetrics(metrics)
+  } catch {
+    // Telemetry failures must not affect generation or cleanup.
+  }
+}
+
 function getInstalledModelNames(models) {
   if (!Array.isArray(models)) {
     return []
@@ -410,6 +461,8 @@ export function createOllamaService({
     process.env.OLLAMA_MAX_OUTPUT_TOKENS ||
       String(DEFAULT_OLLAMA_MAX_OUTPUT_TOKENS),
   ),
+  onGenerationMetrics = (metrics) =>
+    console.info('Ollama generation metrics', metrics),
 } = {}) {
   const visionCapabilities = new Map()
 
@@ -638,8 +691,10 @@ export function createOllamaService({
       timedOut = true
       controller.abort()
     }, timeoutMs)
+    const startedAt = performance.now()
     let stage = 'response_headers'
     let upstreamStatus
+    let responseMetrics
 
     try {
       request.options.signal = controller.signal
@@ -649,6 +704,7 @@ export function createOllamaService({
       let payload
       try {
         payload = await response.json()
+        responseMetrics = payload
       } catch (error) {
         throw new OllamaServiceError(
           'Ollama returned an invalid response.',
@@ -739,6 +795,15 @@ export function createOllamaService({
       )
     } finally {
       clearTimeout(timeout)
+      emitOllamaGenerationMetrics(
+        onGenerationMetrics,
+        createOllamaGenerationMetrics({
+          model: model.trim(),
+          numPredict: outputTokenLimit,
+          response: responseMetrics,
+          requestDurationMs: performance.now() - startedAt,
+        }),
+      )
     }
   }
 
@@ -833,10 +898,12 @@ export function createOllamaService({
       timedOut = true
       controller.abort()
     }, timeoutMs)
+    const startedAt = performance.now()
     let reader
     let completed = false
     let stage = 'response_headers'
     let upstreamStatus
+    let completionMetrics
 
     try {
       request.options.signal = controller.signal
@@ -951,6 +1018,7 @@ export function createOllamaService({
       const recordText = (record) => {
         if (record?.done === true) {
           sawCompletion = true
+          completionMetrics = record
         }
         const text = record?.message?.content
         if (typeof text === 'string' && text.length > 0) {
@@ -1058,6 +1126,16 @@ export function createOllamaService({
       )
     } finally {
       clearTimeout(timeout)
+      emitOllamaGenerationMetrics(
+        onGenerationMetrics,
+        createOllamaGenerationMetrics({
+          model: model.trim(),
+          numPredict: outputTokenLimit,
+          response: completed ? completionMetrics : undefined,
+          requestDurationMs: performance.now() - startedAt,
+          streamCompleted: completed,
+        }),
+      )
       signal?.removeEventListener('abort', abortRequest)
       if (reader) {
         if (!completed) {
