@@ -26,6 +26,145 @@ export class GeminiServiceError extends AIProviderError {
   }
 }
 
+const GEMINI_NORMAL_FINISH_REASONS = new Set(['STOP'])
+const GEMINI_SAFETY_FINISH_REASONS = new Set([
+  'SAFETY',
+  'BLOCKLIST',
+  'PROHIBITED_CONTENT',
+  'SPII',
+  'IMAGE_SAFETY',
+  'IMAGE_PROHIBITED_CONTENT',
+])
+
+function getSafeNumber(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function getGeminiFinishReason(response) {
+  if (typeof response?.finishReason === 'string') {
+    return response.finishReason
+  }
+  if (!Array.isArray(response?.candidates)) {
+    return null
+  }
+  const finishReason = response.candidates[0]?.finishReason
+  return typeof finishReason === 'string' && finishReason.trim()
+    ? finishReason.trim()
+    : null
+}
+
+function getGeminiCompletion(response) {
+  const finishReason = getGeminiFinishReason(response)
+  const usage = response?.usageMetadata
+  const usageMetadata = usage
+    ? {
+        ...(getSafeNumber(usage.promptTokenCount) !== undefined
+          ? { promptTokenCount: getSafeNumber(usage.promptTokenCount) }
+          : {}),
+        ...(getSafeNumber(usage.candidatesTokenCount) !== undefined
+          ? { candidatesTokenCount: getSafeNumber(usage.candidatesTokenCount) }
+          : {}),
+        ...(getSafeNumber(usage.thoughtsTokenCount) !== undefined
+          ? { thoughtsTokenCount: getSafeNumber(usage.thoughtsTokenCount) }
+          : {}),
+        ...(getSafeNumber(usage.totalTokenCount) !== undefined
+          ? { totalTokenCount: getSafeNumber(usage.totalTokenCount) }
+          : {}),
+      }
+    : {}
+  const promptBlockReason =
+    typeof response?.promptFeedback?.blockReason === 'string'
+      ? response.promptFeedback.blockReason
+      : null
+
+  if (GEMINI_NORMAL_FINISH_REASONS.has(finishReason)) {
+    return {
+      status: 'completed',
+      finishReason,
+      ...(promptBlockReason ? { promptBlockReason } : {}),
+      ...(Object.keys(usageMetadata).length > 0
+        ? { usageMetadata }
+        : {}),
+    }
+  }
+  if (finishReason === 'MAX_TOKENS') {
+    return {
+      status: 'truncated',
+      finishReason,
+      ...(Object.keys(usageMetadata).length > 0
+        ? { usageMetadata }
+        : {}),
+    }
+  }
+  if (
+    GEMINI_SAFETY_FINISH_REASONS.has(finishReason) ||
+    promptBlockReason
+  ) {
+    return {
+      status: 'safety',
+      finishReason: finishReason ?? 'PROMPT_BLOCKED',
+      ...(promptBlockReason ? { promptBlockReason } : {}),
+      ...(Object.keys(usageMetadata).length > 0
+        ? { usageMetadata }
+        : {}),
+    }
+  }
+  if (finishReason) {
+    return {
+      status: 'abnormal',
+      finishReason,
+      ...(Object.keys(usageMetadata).length > 0
+        ? { usageMetadata }
+        : {}),
+    }
+  }
+  return {
+    status: 'completed_without_finish_metadata',
+    finishReason: null,
+    ...(Object.keys(usageMetadata).length > 0
+      ? { usageMetadata }
+      : {}),
+  }
+}
+
+function createGeminiCompletionError(completion, partialText = '') {
+  const partial = typeof partialText === 'string' ? partialText.trim() : ''
+  let error
+  if (completion.status === 'truncated') {
+    error = new GeminiServiceError(
+      'Gemini reached the output token limit before completing the response.',
+      'GEMINI_RESPONSE_MAX_TOKENS',
+      {
+        completion,
+        ...(partial ? { partialText: partial } : {}),
+      },
+    )
+  } else if (completion.status === 'safety') {
+    error = new GeminiServiceError(
+      'Gemini stopped the response because of a safety or content filter.',
+      'GEMINI_RESPONSE_SAFETY',
+      {
+        completion,
+        ...(partial ? { partialText: partial } : {}),
+      },
+    )
+  } else {
+    error = new GeminiServiceError(
+      'Gemini stopped the response for an abnormal completion reason.',
+      'GEMINI_RESPONSE_ABNORMAL',
+      {
+        completion,
+        ...(partial ? { partialText: partial } : {}),
+      },
+    )
+  }
+  error.completion = completion
+  if (partial) {
+    error.partialText = partial
+  }
+  return error
+}
+
 function getHeaderValue(headers, name) {
   if (typeof headers?.get === 'function') {
     return headers.get(name)
@@ -451,11 +590,27 @@ export function createGeminiService({
         config,
       })
 
-      if (typeof response.text !== 'string' || !response.text.trim()) {
-        throw new Error('Gemini returned an empty response.')
+      const text =
+        typeof response?.text === 'string' ? response.text.trim() : ''
+      const completion = getGeminiCompletion(response)
+      if (
+        completion.status === 'truncated' ||
+        completion.status === 'safety' ||
+        completion.status === 'abnormal'
+      ) {
+        throw createGeminiCompletionError(completion, text)
+      }
+      if (!text) {
+        const emptyError = new GeminiServiceError(
+          'Gemini returned an empty response.',
+          'GEMINI_INVALID_RESPONSE',
+          { completion },
+        )
+        emptyError.completion = completion
+        throw emptyError
       }
 
-      return response.text.trim()
+      return text
     } catch (error) {
       if (error instanceof GeminiServiceError) {
         throw error
@@ -516,20 +671,67 @@ export function createGeminiService({
         config,
       })
       let receivedText = false
+      let receivedTextContent = ''
+      let completion = null
       for await (const chunk of stream) {
+        const chunkCompletion = getGeminiCompletion(chunk)
+        if (
+          chunkCompletion.status !== 'completed_without_finish_metadata'
+        ) {
+          completion = chunkCompletion
+        }
         if (typeof chunk?.text === 'string' && chunk.text.length > 0) {
           receivedText = true
-          yield chunk.text
+          receivedTextContent += chunk.text
         }
       }
 
       if (!receivedText) {
-        throw new GeminiServiceError(
+        if (
+          completion &&
+          (completion.status === 'truncated' ||
+            completion.status === 'safety' ||
+            completion.status === 'abnormal')
+        ) {
+          throw createGeminiCompletionError(completion)
+        }
+        const emptyError = new GeminiServiceError(
           'Gemini returned an empty response.',
           'GEMINI_INVALID_RESPONSE',
+          { completion: completion ?? { status: 'missing', finishReason: null } },
         )
+        emptyError.completion =
+          completion ?? { status: 'missing', finishReason: null }
+        throw emptyError
       }
+      if (
+        !completion ||
+        completion.status === 'completed_without_finish_metadata'
+      ) {
+        const incompleteError = new GeminiServiceError(
+          'Gemini stream ended without a valid completion signal.',
+          'GEMINI_STREAM_INCOMPLETE',
+          { completion: completion ?? { status: 'missing', finishReason: null } },
+        )
+        incompleteError.completion =
+          completion ?? { status: 'missing', finishReason: null }
+        if (receivedTextContent) {
+          incompleteError.partialText = receivedTextContent
+        }
+        throw incompleteError
+      }
+      if (
+        completion.status === 'truncated' ||
+        completion.status === 'safety' ||
+        completion.status === 'abnormal'
+      ) {
+        throw createGeminiCompletionError(completion, receivedTextContent)
+      }
+      yield receivedTextContent
     } catch (error) {
+      if (signal?.aborted) {
+        throw makeAbortError(signal)
+      }
       if (error instanceof GeminiServiceError) {
         throw error
       }

@@ -16,7 +16,10 @@ const history = [
   { role: 'user', message_content: 'No injury, just after a long walk.' },
 ]
 
-function createService({ responseText = '  Rest and monitor it.  ' } = {}) {
+function createService({
+  responseText = '  Rest and monitor it.  ',
+  response = undefined,
+} = {}) {
   let request
   const service = createGeminiService({
     getApiKey: () => 'test-api-key',
@@ -28,7 +31,7 @@ function createService({ responseText = '  Rest and monitor it.  ' } = {}) {
         models: {
           async generateContent(input) {
             request = input
-            return { text: responseText }
+            return response ?? { text: responseText }
           },
         },
       }
@@ -55,6 +58,7 @@ function createStreamingService(options = {}) {
           async generateContentStream() {
             return (async function* () {
               yield { text: 'A response.' }
+              yield { candidates: [{ finishReason: 'STOP' }] }
             })()
           },
         },
@@ -96,6 +100,115 @@ test('sends chronological owner-scoped conversation history to Gemini', async ()
   ])
 })
 
+test('returns normal Gemini completion with optional usage metadata', async () => {
+  const { service } = createService({
+    response: {
+      text: 'Rest and monitor symptoms.',
+      candidates: [{ finishReason: 'STOP' }],
+      usageMetadata: {
+        promptTokenCount: 120,
+        candidatesTokenCount: 18,
+        totalTokenCount: 138,
+      },
+    },
+  })
+
+  await assert.doesNotReject(() =>
+    service('What can cause knee pain?', history),
+  )
+  assert.equal(
+    await service('What can cause knee pain?', history),
+    'Rest and monitor symptoms.',
+  )
+})
+
+test('returns normal Gemini completion when usage metadata is missing', async () => {
+  const { service } = createService({
+    response: {
+      text: 'Rest and monitor symptoms.',
+      candidates: [{ finishReason: 'STOP' }],
+    },
+  })
+
+  assert.equal(
+    await service('What can cause knee pain?', history),
+    'Rest and monitor symptoms.',
+  )
+})
+
+test('reports MAX_TOKENS without silently accepting partial text', async () => {
+  const { service } = createService({
+    response: {
+      text: 'This answer reaches the output limit without a completed final',
+      candidates: [{ finishReason: 'MAX_TOKENS' }],
+      usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 1024 },
+    },
+  })
+
+  await assert.rejects(
+    service('Give a long orthopedic assessment.', history),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_RESPONSE_MAX_TOKENS' &&
+      error.completion.status === 'truncated' &&
+      error.completion.finishReason === 'MAX_TOKENS' &&
+      error.partialText ===
+        'This answer reaches the output limit without a completed final',
+  )
+})
+
+test('reports Gemini safety termination explicitly', async () => {
+  const { service } = createService({
+    response: {
+      text: 'A partial safety-filtered reply',
+      candidates: [{ finishReason: 'SAFETY' }],
+    },
+  })
+
+  await assert.rejects(
+    service('Synthetic blocked prompt.', history),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_RESPONSE_SAFETY' &&
+      error.completion.status === 'safety' &&
+      error.completion.finishReason === 'SAFETY',
+  )
+})
+
+test('reports prompt blocking when only prompt feedback is available', async () => {
+  const { service } = createService({
+    response: {
+      text: '',
+      promptFeedback: { blockReason: 'SAFETY' },
+    },
+  })
+
+  await assert.rejects(
+    service('Synthetic blocked prompt.', history),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_RESPONSE_SAFETY' &&
+      error.completion.status === 'safety',
+  )
+})
+
+test('reports empty Gemini responses separately from normal completion', async () => {
+  const { service } = createService({
+    response: {
+      text: '',
+      candidates: [{ finishReason: 'STOP' }],
+    },
+  })
+
+  await assert.rejects(
+    service('What could cause knee pain?', history),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_INVALID_RESPONSE' &&
+      error.completion.status === 'completed',
+  )
+})
+
 test('streams Gemini text chunks using the same model, history, and safety instructions', async () => {
   let request
   const service = createGeminiService({
@@ -109,6 +222,7 @@ test('streams Gemini text chunks using the same model, history, and safety instr
             return (async function* () {
               yield { text: 'Ask about ' }
               yield { text: 'the swelling.' }
+              yield { candidates: [{ finishReason: 'STOP' }] }
             })()
           },
         },
@@ -124,7 +238,7 @@ test('streams Gemini text chunks using the same model, history, and safety instr
     chunks.push(chunk)
   }
 
-  assert.deepEqual(chunks, ['Ask about ', 'the swelling.'])
+  assert.deepEqual(chunks, ['Ask about the swelling.'])
   assert.equal(request.model, 'test-gemini-model')
   assert.deepEqual(request.contents, [
     { role: 'user', parts: [{ text: history[0].message_content }] },
@@ -137,6 +251,275 @@ test('streams Gemini text chunks using the same model, history, and safety instr
   assert.equal(request.config.systemInstruction, ORTHOPEDIC_SYSTEM_INSTRUCTION)
   assert.equal(request.config.maxOutputTokens, MAX_OUTPUT_TOKENS)
   assert.equal(request.config.thinkingConfig, undefined)
+})
+
+test('accepts a successful Gemini stream with STOP completion metadata', async () => {
+  const service = createGeminiService({
+    getApiKey: () => 'test-api-key',
+    getModelName: () => 'test-gemini-model',
+    createClient() {
+      return {
+        models: {
+          async generateContentStream() {
+            return (async function* () {
+              yield { text: 'A complete ' }
+              yield { text: 'answer.' }
+              yield {
+                candidates: [{ finishReason: 'STOP' }],
+                usageMetadata: {
+                  promptTokenCount: 50,
+                  candidatesTokenCount: 4,
+                },
+              }
+            })()
+          },
+        },
+      }
+    },
+  })
+
+  const chunks = []
+  for await (const chunk of service.streamResponse('What could cause knee pain?')) {
+    chunks.push(chunk)
+  }
+
+  assert.deepEqual(chunks, ['A complete answer.'])
+})
+
+test('accepts STOP stream completion when usage metadata is missing', async () => {
+  const service = createGeminiService({
+    getApiKey: () => 'test-api-key',
+    getModelName: () => 'test-gemini-model',
+    createClient() {
+      return {
+        models: {
+          async generateContentStream() {
+            return (async function* () {
+              yield { text: 'A complete answer.' }
+              yield { candidates: [{ finishReason: 'STOP' }] }
+            })()
+          },
+        },
+      }
+    },
+  })
+
+  const chunks = []
+  for await (const chunk of service.streamResponse('What could cause knee pain?')) {
+    chunks.push(chunk)
+  }
+
+  assert.deepEqual(chunks, ['A complete answer.'])
+})
+
+test('rejects a Gemini stream that ends with text but no completion signal', async () => {
+  const service = createGeminiService({
+    getApiKey: () => 'test-api-key',
+    getModelName: () => 'test-gemini-model',
+    createClient() {
+      return {
+        models: {
+          async generateContentStream() {
+            return (async function* () {
+              yield { text: 'A partial answer' }
+            })()
+          },
+        },
+      }
+    },
+  })
+
+  const chunks = []
+  await assert.rejects(
+    (async () => {
+      for await (const chunk of service.streamResponse('What could cause knee pain?')) {
+        chunks.push(chunk)
+      }
+    })(),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_STREAM_INCOMPLETE' &&
+      error.partialText === 'A partial answer',
+  )
+  assert.deepEqual(chunks, [])
+})
+
+test('reports MAX_TOKENS when the Gemini stream ends at the output limit', async () => {
+  const service = createGeminiService({
+    getApiKey: () => 'test-api-key',
+    getModelName: () => 'test-gemini-model',
+    createClient() {
+      return {
+        models: {
+          async generateContentStream() {
+            return (async function* () {
+              yield { text: 'A truncated answer' }
+              yield { candidates: [{ finishReason: 'MAX_TOKENS' }] }
+            })()
+          },
+        },
+      }
+    },
+  })
+
+  const chunks = []
+  await assert.rejects(
+    (async () => {
+      for await (const chunk of service.streamResponse('What could cause knee pain?')) {
+        chunks.push(chunk)
+      }
+    })(),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_RESPONSE_MAX_TOKENS' &&
+      error.completion.status === 'truncated',
+  )
+  assert.deepEqual(chunks, [])
+})
+
+test('does not yield partial Gemini text for a safety termination', async () => {
+  const service = createGeminiService({
+    getApiKey: () => 'test-api-key',
+    getModelName: () => 'test-gemini-model',
+    createClient() {
+      return {
+        models: {
+          async generateContentStream() {
+            return (async function* () {
+              yield { text: 'A partial safety-filtered reply' }
+              yield { candidates: [{ finishReason: 'SAFETY' }] }
+            })()
+          },
+        },
+      }
+    },
+  })
+
+  const chunks = []
+  await assert.rejects(
+    (async () => {
+      for await (const chunk of service.streamResponse('Synthetic blocked prompt')) {
+        chunks.push(chunk)
+      }
+    })(),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_RESPONSE_SAFETY' &&
+      error.completion.finishReason === 'SAFETY',
+  )
+  assert.deepEqual(chunks, [])
+})
+
+test('does not yield partial Gemini text for abnormal terminal reasons', async () => {
+  const service = createGeminiService({
+    getApiKey: () => 'test-api-key',
+    getModelName: () => 'test-gemini-model',
+    createClient() {
+      return {
+        models: {
+          async generateContentStream() {
+            return (async function* () {
+              yield { text: 'A partial abnormal reply' }
+              yield { candidates: [{ finishReason: 'RECITATION' }] }
+            })()
+          },
+        },
+      }
+    },
+  })
+
+  const chunks = []
+  await assert.rejects(
+    (async () => {
+      for await (const chunk of service.streamResponse('Synthetic prompt')) {
+        chunks.push(chunk)
+      }
+    })(),
+    (error) =>
+      error instanceof GeminiServiceError &&
+      error.code === 'GEMINI_RESPONSE_ABNORMAL' &&
+      error.completion.finishReason === 'RECITATION',
+  )
+  assert.deepEqual(chunks, [])
+})
+
+test('does not yield partial Gemini text when the stream is cancelled', async () => {
+  const requestController = new AbortController()
+  let clientOptions
+  let fetchSignal
+  const service = createGeminiService({
+    getApiKey: () => 'test-api-key',
+    getModelName: () => 'test-gemini-model',
+    fetchImpl: async (_input, init) => {
+      fetchSignal = init.signal
+      return { ok: true }
+    },
+    createClient(_apiKey, options) {
+      clientOptions = options
+      return {
+        models: {
+          async generateContentStream() {
+            return (async function* () {
+              yield { text: 'A partial cancelled reply' }
+              await new Promise((_resolve, reject) => {
+                if (requestController.signal.aborted) {
+                  reject(
+                    Object.assign(new Error('The operation was aborted.'), {
+                      name: 'AbortError',
+                    }),
+                  )
+                  return
+                }
+                const timer = setTimeout(() => {
+                  reject(
+                    Object.assign(new Error('Cancellation test timed out.'), {
+                      name: 'TimeoutError',
+                    }),
+                  )
+                }, 500)
+                requestController.signal.addEventListener(
+                  'abort',
+                  () => {
+                    clearTimeout(timer)
+                    reject(
+                      Object.assign(new Error('The operation was aborted.'), {
+                        name: 'AbortError',
+                      }),
+                    )
+                  },
+                  { once: true },
+                )
+              })
+            })()
+          },
+        },
+      }
+    },
+  })
+
+  const chunks = []
+  const streamPromise = (async () => {
+    for await (const chunk of service.streamResponse(
+      'What can cause knee pain?',
+      [],
+      [],
+      [],
+      { signal: requestController.signal },
+    )) {
+      chunks.push(chunk)
+    }
+  })()
+
+  await clientOptions.httpOptions.fetch('https://example.test')
+  assert.equal(fetchSignal.aborted, false)
+  requestController.abort()
+  assert.equal(fetchSignal.aborted, true)
+
+  await assert.rejects(
+    streamPromise,
+    { name: 'AbortError' },
+  )
+  assert.deepEqual(chunks, [])
 })
 
 test('resolves supported Gemini thinking levels and preserves the model default when unset', () => {
@@ -196,6 +579,7 @@ test('passes the configured Gemini thinking level through the streaming request'
             request = input
             return (async function* () {
               yield { text: 'A response.' }
+              yield { candidates: [{ finishReason: 'STOP' }] }
             })()
           },
         },
@@ -228,6 +612,7 @@ test('forwards cancellation through the Gemini SDK fetch implementation', async 
           async generateContentStream() {
             return (async function* () {
               yield { text: 'A response.' }
+              yield { candidates: [{ finishReason: 'STOP' }] }
             })()
           },
         },
@@ -435,6 +820,7 @@ test('reports model and prompt-size metrics without logging prompt content', asy
           async generateContentStream() {
             return (async function* () {
               yield { text: 'A brief reply.' }
+              yield { candidates: [{ finishReason: 'STOP' }] }
             })()
           },
         },
