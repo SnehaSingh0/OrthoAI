@@ -3,7 +3,7 @@ import {
   getConfiguredModelId,
   getProviderConfig,
 } from './modelRegistry.js'
-import { buildConversationMessages } from './conversationFormatter.js'
+import { buildOllamaConversationMessages } from './conversationFormatter.js'
 import { OLLAMA_SYSTEM_INSTRUCTION } from './systemInstruction.js'
 import { MAX_OUTPUT_TOKENS } from './generationLimits.js'
 import { getConfiguredOllamaEmbeddingModel } from '../rag/ollamaEmbeddingProvider.js'
@@ -14,6 +14,20 @@ import {
 const DEFAULT_OLLAMA_BASE_URL = getProviderConfig('ollama').baseUrl
 const DEFAULT_OLLAMA_TIMEOUT_MS = 120000
 const DEFAULT_OLLAMA_MAX_OUTPUT_TOKENS = 256
+export const OLLAMA_RAG_REFERENCE_LIMIT = 3
+
+export function limitOllamaRagReferences(references) {
+  if (!Array.isArray(references)) {
+    return []
+  }
+  return references
+    .filter(
+      (reference) =>
+        typeof reference?.chunk_content === 'string' &&
+        reference.chunk_content.trim(),
+    )
+    .slice(0, OLLAMA_RAG_REFERENCE_LIMIT)
+}
 
 export class OllamaServiceError extends AIProviderError {
   constructor(message, code, options = {}) {
@@ -131,6 +145,32 @@ function getOllamaMaxOutputTokens(requestedLimit, configuredLimit) {
   return limit
 }
 
+function parseOllamaNumThread(value) {
+  if (value === undefined || value === null) {
+    return undefined
+  }
+  const normalized = typeof value === 'string' ? value.trim() : value
+  if (normalized === '') {
+    return undefined
+  }
+  if (
+    normalized !== 1 &&
+    normalized !== 2 &&
+    normalized !== '1' &&
+    normalized !== '2'
+  ) {
+    throw new OllamaServiceError(
+      'Ollama thread configuration is invalid.',
+      'OLLAMA_CONFIGURATION_INVALID',
+    )
+  }
+  return Number(normalized)
+}
+
+function getOllamaThinkRequestOption(model) {
+  return model.trim() === 'qwen3:4b' ? { think: false } : {}
+}
+
 const OLLAMA_MODEL_NAME_PATTERN =
   /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$/
 
@@ -157,6 +197,7 @@ function createOllamaGenerationMetrics({
     requestDurationMs: Math.round(requestDurationMs * 10) / 10,
   }
   const responseMetrics = [
+    ['loadDurationNs', 'load_duration'],
     ['promptEvalCount', 'prompt_eval_count'],
     ['promptEvalDurationNs', 'prompt_eval_duration'],
     ['evalCount', 'eval_count'],
@@ -389,6 +430,8 @@ export function createOllamaService({
     process.env.OLLAMA_BASE_URL?.trim() || DEFAULT_OLLAMA_BASE_URL,
   getProxySecret = () => process.env.OLLAMA_PROXY_SECRET?.trim() || '',
   getModelName = getConfiguredOllamaModel,
+  environment = process.env,
+  numThread,
   timeoutMs = Number.parseInt(
     process.env.OLLAMA_TIMEOUT_MS || String(DEFAULT_OLLAMA_TIMEOUT_MS),
     10,
@@ -400,6 +443,9 @@ export function createOllamaService({
   onGenerationMetrics = (metrics) =>
     console.info('Ollama generation metrics', metrics),
 } = {}) {
+  const configuredNumThread = parseOllamaNumThread(
+    numThread === undefined ? environment?.OLLAMA_NUM_THREAD : numThread,
+  )
   const visionCapabilities = new Map()
 
   async function validateAttachments(attachments = [], { modelName } = {}) {
@@ -590,11 +636,11 @@ export function createOllamaService({
         role: 'system',
         content: OLLAMA_SYSTEM_INSTRUCTION,
       },
-      ...buildConversationMessages(
+      ...buildOllamaConversationMessages(
         message,
         conversationHistory,
         attachments,
-        retrievedReferences,
+        limitOllamaRagReferences(retrievedReferences),
       ),
     ]
     const imageData = attachments
@@ -616,7 +662,13 @@ export function createOllamaService({
         body: JSON.stringify({
           model: model.trim(),
           messages,
-          options: { num_predict: outputTokenLimit },
+          options: {
+            num_predict: outputTokenLimit,
+            ...(configuredNumThread === undefined
+              ? {}
+              : { num_thread: configuredNumThread }),
+          },
+          ...getOllamaThinkRequestOption(model),
           stream: false,
         }),
       },
@@ -790,11 +842,11 @@ export function createOllamaService({
         role: 'system',
         content: OLLAMA_SYSTEM_INSTRUCTION,
       },
-      ...buildConversationMessages(
+      ...buildOllamaConversationMessages(
         message,
         conversationHistory,
         attachments,
-        retrievedReferences,
+        limitOllamaRagReferences(retrievedReferences),
       ),
     ]
     const imageData = attachments
@@ -817,7 +869,13 @@ export function createOllamaService({
         body: JSON.stringify({
           model: model.trim(),
           messages,
-          options: { num_predict: outputTokenLimit },
+          options: {
+            num_predict: outputTokenLimit,
+            ...(configuredNumThread === undefined
+              ? {}
+              : { num_thread: configuredNumThread }),
+          },
+          ...getOllamaThinkRequestOption(model),
           stream: true,
         }),
       },

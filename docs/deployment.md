@@ -141,6 +141,7 @@ the host's private environment settings.
 | `RAG_EMBEDDING_PROVIDER` | Required with Groq chat; separately selects `gemini`, `openai`, or `ollama`. Set to `gemini` on Render when selecting remote Ollama chat to keep the existing Gemini embeddings. |
 | `GEMINI_EMBEDDING_MODEL`, `OPENAI_EMBEDDING_MODEL`, `OLLAMA_EMBEDDING_MODEL` | Optional model selection for the matching embedding provider. |
 | `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_MS` | Ollama URL may be loopback or an HTTPS `trycloudflare.com` Quick Tunnel hostname. Remote access also requires `OLLAMA_PROXY_SECRET`; a localhost URL on Render points to the Render container. |
+| `OLLAMA_NUM_THREAD` | Optional Ollama-only runner setting; accepts `1` or `2`. Unset preserves Ollama's automatic thread selection. It does not configure batch threads. |
 | `OLLAMA_PROXY_SECRET` | Required on Render and EC2 for remote Ollama. Use the same randomly generated 32-byte value, encoded as 64 hexadecimal characters. Store it only in private environment settings. |
 | `OLLAMA_PROXY_PORT`, `OLLAMA_PROXY_MAX_BODY_BYTES` | EC2 proxy only; defaults are `11435` and `25165824` bytes (24 MiB). The proxy binds to `127.0.0.1` regardless of port. |
 | `RAG_EMBEDDING_BATCH_SIZE`, `RAG_CHUNK_SIZE`, `RAG_CHUNK_OVERLAP`, `RAG_TOP_K`, `RAG_MAX_COSINE_DISTANCE` | Optional RAG ingestion/retrieval tuning; existing defaults are retained. |

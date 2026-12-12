@@ -149,6 +149,29 @@ const RESOLVED_URGENT_SIGNALS = Object.freeze([
   'saddleNumbness',
   'progressiveLegWeakness',
 ])
+const OLLAMA_WARNING_SIGNAL_LABELS = Object.freeze({
+  hot: 'hot or red joint',
+  swollen: 'swelling',
+  fever: 'fever',
+  unwell: 'feeling unwell',
+  severeInjury: 'severe injury',
+  severePain: 'severe pain',
+  unableWeight: 'unable to bear weight or walk',
+  unableUseLimb: 'unable to use or move a limb',
+  deformity: 'visible deformity',
+  openWound: 'open wound or exposed bone',
+  fractureDislocation: 'possible fracture or dislocation mentioned',
+  weakness: 'weakness',
+  sensoryChange: 'numbness, tingling, or loss of sensation',
+  acuteChange: 'sudden or worsening change',
+  suddenLoss: 'sudden loss of strength, sensation, or movement',
+  coldLimb: 'cold limb',
+  discoloredLimb: 'pale, blue, or discolored limb',
+  backPain: 'back or spine pain',
+  bladderBowel: 'bladder or bowel symptoms',
+  saddleNumbness: 'saddle or groin numbness',
+  progressiveLegWeakness: 'progressive leg weakness',
+})
 
 function messageText(entry) {
   return typeof entry?.message_content === 'string'
@@ -498,6 +521,7 @@ export function buildClinicalInterviewState(history = []) {
       questionCount: 0,
       active: false,
       askedQuestions: [],
+      activeWarningSymptoms: [],
     }
   }
 
@@ -751,6 +775,7 @@ export function buildClinicalInterviewState(history = []) {
     questionCount: questionsAsked.length,
     active: lastAssistantAsked,
     askedQuestions: questionsAsked,
+    activeWarningSymptoms: getActiveOllamaWarningSymptoms(messages),
   }
 }
 
@@ -795,6 +820,543 @@ export function formatClinicalInterviewContext(state) {
     `Patient corrections (latest values override earlier answers): ${formatList(state.corrections.map(({ detail }) => detail), 12)}`,
     'Do not infer negative symptoms from missing information. Use corrected values as current; do not describe superseded values or explicitly resolved symptoms as current unless later reported again.',
   ].join('\n')
+}
+
+function getOllamaSeverityValue(answer, fallbackValue) {
+  const severityMatch = (text) =>
+    typeof text === 'string'
+      ? text.match(/\b(\d+(?:\.\d+)?)\s*(?:\/\s*10|out\s+of\s+10)\b/i)
+      : null
+  const correctionClause = getCorrectionClause(answer)
+  const match = severityMatch(correctionClause) ?? severityMatch(answer)
+  const parsedValue = match
+    ? Number(match[1])
+    : /^\d+(?:\.\d+)?$/.test(String(fallbackValue ?? '').trim())
+      ? Number(fallbackValue)
+      : Number.NaN
+  return Number.isFinite(parsedValue) && parsedValue >= 0 && parsedValue <= 10
+    ? `${parsedValue}/10`
+    : 'reported'
+}
+
+function getOllamaMovementLimitation(answer) {
+  if (typeof answer !== 'string') {
+    return null
+  }
+
+  const movement =
+    '(?:walk(?:ing)?|bear weight|put weight|stand(?:ing)?|bend(?:ing)?|straighten(?:ing)?|raise|raising|lift(?:ing)?|turn(?:ing)?|rotate|rotating|move|moving|flex(?:ing)?|extend(?:ing)?)'
+  const match = new RegExp(
+    String.raw`\b(?:difficult|difficulty|hard|trouble|unable|cannot|can't|limited|not able)\b(?:\s+(?:to|with|in))?\s+${movement}\b|\b${movement}\b.{0,24}\b(?:difficult|hard|trouble|limited|painful)\b`,
+    'i',
+  ).exec(answer)
+
+  if (!match || /\b(?:not|no|never)\s*$/i.test(answer.slice(0, match.index))) {
+    return null
+  }
+
+  return match[0].toLowerCase().replace(/\s+/g, ' ')
+}
+
+function getOllamaMovementValue(answer) {
+  if (typeof answer !== 'string') {
+    return null
+  }
+
+  const movement =
+    '(?:walk(?:ing)?|bear weight|put weight|stand(?:ing)?|bend(?:ing)?|straighten(?:ing)?|raise|raising|lift(?:ing)?|turn(?:ing)?|rotate|rotating|move|moving|flex(?:ing)?|extend(?:ing)?)'
+  const valueFromText = (text) => {
+    const normalPattern = new RegExp(
+      String.raw`\b(?:can|am able to|able to)\s+${movement}\b.{0,40}\b(?:normally|without difficulty|without pain|as usual|full range)\b|\b(?:normal(?:ly)?|without difficulty|without pain|full range of motion)\b.{0,40}\b${movement}\b`,
+      'i',
+    )
+    if (normalPattern.test(text)) {
+      return 'normal'
+    }
+
+    const limitation = getOllamaMovementLimitation(text)
+    if (limitation) {
+      return limitation
+    }
+
+    const abilityMatch = new RegExp(
+      String.raw`\b(?:can|am able to|able to)\s+(${movement})\b`,
+      'i',
+    ).exec(text)
+    return abilityMatch ? `able to ${abilityMatch[1].toLowerCase()}` : null
+  }
+
+  const correctionClause = getCorrectionClause(answer)
+  const text = correctionClause || answer
+  const contrastClauses = text.split(/\b(?:but|however|although)\b/i)
+  for (let index = contrastClauses.length - 1; index > 0; index -= 1) {
+    const clause = contrastClauses[index]
+    if (!UNCERTAIN_ANSWER_PATTERN.test(clause)) {
+      const value = valueFromText(clause)
+      if (value) {
+        return value
+      }
+    }
+  }
+
+  return (
+    valueFromText(text) ??
+    (text === answer ? null : valueFromText(answer))
+  )
+}
+
+function hasExplicitOllamaTopicValue(topic, answer) {
+  if (topic === 'severity') {
+    return getOllamaSeverityValue(answer, '') !== 'reported'
+  }
+  if (topic === 'side') {
+    return Boolean(getExplicitSide(answer))
+  }
+  if (topic === 'range_of_motion') {
+    return Boolean(getOllamaMovementValue(answer))
+  }
+  if (topic === 'time_course') {
+    return getOllamaTimeCourseValue(answer, '') !== 'reported'
+  }
+  return false
+}
+
+function getOllamaTimeCourseValue(answer, fallbackValue) {
+  const timeCourseMatch = (text) =>
+    typeof text === 'string'
+      ? text.match(
+          /\b(?:today|yesterday|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:minutes?|hours?|days?|weeks?|months?|years?))\b/i,
+        )
+      : null
+  const correctionClause = getCorrectionClause(answer)
+  const match =
+    timeCourseMatch(correctionClause) ?? timeCourseMatch(answer)
+  if (match) {
+    return match[0].toLowerCase()
+  }
+
+  const normalizedValue =
+    typeof fallbackValue === 'string' ? fallbackValue.trim().toLowerCase() : ''
+  return ['yesterday', 'today', 'few minutes'].includes(normalizedValue)
+    ? normalizedValue
+    : 'reported'
+}
+
+function isOllamaTopicUncertain(topic, answer, question) {
+  if (typeof answer !== 'string') {
+    return false
+  }
+  const uncertaintyPattern = new RegExp(
+    UNCERTAIN_ANSWER_PATTERN.source,
+    'gi',
+  )
+  const matches = [...answer.matchAll(uncertaintyPattern)]
+  const latestUncertainty = matches.at(-1)
+  if (!latestUncertainty) {
+    return false
+  }
+
+  const correctionClause = getCorrectionClause(answer)
+  const correctionStart = correctionClause
+    ? answer.lastIndexOf(correctionClause)
+    : -1
+  if (
+    correctionStart > latestUncertainty.index &&
+    !UNCERTAIN_ANSWER_PATTERN.test(correctionClause) &&
+    isOllamaCorrectionForTopic({ topic, detail: correctionClause })
+  ) {
+    return false
+  }
+
+  const uncertainSuffix = answer.slice(latestUncertainty.index)
+  const laterContrastClauses = uncertainSuffix
+    .split(/\b(?:but|however|although)\b/i)
+    .slice(1)
+  if (
+    laterContrastClauses.some(
+      (clause) =>
+        !UNCERTAIN_ANSWER_PATTERN.test(clause) &&
+        hasExplicitOllamaTopicValue(topic, clause),
+    )
+  ) {
+    return false
+  }
+
+  const uncertainTopics = getTopics(answer.slice(latestUncertainty.index))
+  return uncertainTopics.length > 0
+    ? uncertainTopics.includes(topic)
+    : getTopics(question).includes(topic)
+}
+
+function getOllamaTopicValue(topic, answer, value, question = '') {
+  const normalizedValue =
+    typeof value === 'string' ? value.trim().toLowerCase() : ''
+  if (isOllamaTopicUncertain(topic, answer, question)) {
+    return 'unknown'
+  }
+
+  if (topic === 'severity') {
+    const severity = getOllamaSeverityValue(answer, value)
+    return severity === 'reported' && normalizedValue === 'unknown'
+      ? 'unknown'
+      : severity
+  }
+  if (topic === 'side') {
+    return (
+      getExplicitSide(getCorrectionClause(answer)) ??
+      getExplicitSide(answer) ??
+      (['left', 'right', 'both'].includes(normalizedValue)
+        ? normalizedValue
+        : 'unknown')
+    )
+  }
+  if (topic === 'range_of_motion') {
+    const movement = getOllamaMovementValue(answer)
+    return movement ??
+      (normalizedValue === 'unknown'
+        ? 'unknown'
+        : ['yes', 'no'].includes(normalizedValue)
+          ? normalizedValue
+          : 'reported')
+  }
+  if (topic === 'time_course') {
+    const timeCourse = getOllamaTimeCourseValue(answer, value)
+    return timeCourse === 'reported' && normalizedValue === 'unknown'
+      ? 'unknown'
+      : timeCourse
+  }
+  if (['left', 'right', 'both'].includes(normalizedValue)) {
+    return 'reported'
+  }
+
+  return normalizedValue || 'reported'
+}
+
+function getCorrectionClause(detail) {
+  if (typeof detail !== 'string') {
+    return ''
+  }
+  const markers = [
+    /\bactually\b/gi,
+    /\bcorrection\b/gi,
+    /\bi meant\b/gi,
+    /\bi mean\b/gi,
+    /\bsorry\b/gi,
+  ]
+  const positions = markers.flatMap((pattern) =>
+    [...detail.matchAll(pattern)].map((match) => match.index),
+  )
+  const lastPosition = Math.max(...positions)
+  return Number.isFinite(lastPosition) ? detail.slice(lastPosition) : ''
+}
+
+function isOllamaCorrectionForTopic(correction) {
+  const clause = getCorrectionClause(correction?.detail)
+  if (!clause) {
+    return false
+  }
+  if (getTopics(clause).includes(correction.topic)) {
+    return true
+  }
+  if (correction.topic === 'side') {
+    return Boolean(getExplicitSide(clause))
+  }
+  if (correction.topic === 'severity') {
+    return getOllamaSeverityValue(clause, '') !== 'reported'
+  }
+  if (correction.topic === 'range_of_motion') {
+    return Boolean(getOllamaMovementLimitation(clause))
+  }
+  if (correction.topic === 'time_course') {
+    return /\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|yesterday|today|tomorrow|\d+\s*(?:minutes?|hours?|days?|weeks?|months?))\b/i.test(
+      clause,
+    )
+  }
+  return false
+}
+
+function getOllamaTopicAnswers(state) {
+  const topicAnswers = new Map()
+  for (const { question, answer, topics = [], interpretation } of state.confirmedAnswers) {
+    const answerTopics = new Set([...topics, ...getTopics(answer)])
+    for (const topic of answerTopics) {
+      topicAnswers.set(topic, {
+        topic,
+        answer,
+        question,
+        value: getOllamaTopicValue(topic, answer, interpretation, question),
+      })
+    }
+  }
+
+  for (const [topic, entry] of Object.entries(state.latestAnswersByTopic ?? {})) {
+    const cameFromQuestionAnswer = state.confirmedAnswers.some(
+      (confirmedAnswer) =>
+        confirmedAnswer.answer === entry.answer &&
+        confirmedAnswer.topics?.includes(topic),
+    )
+    if (!cameFromQuestionAnswer) {
+      topicAnswers.set(topic, {
+        topic,
+        ...entry,
+        value: getOllamaTopicValue(topic, entry.answer, entry.value, entry.question),
+      })
+    }
+  }
+
+  return [...topicAnswers.values()]
+}
+
+export function formatOllamaClinicalInterviewContext(
+  state,
+  currentMessage = '',
+  conversationHistory = [],
+) {
+  if (!state?.originalComplaint) {
+    return ''
+  }
+
+  const excerpt = (value) =>
+    typeof value === 'string' && value.length > 240
+      ? `${value.slice(0, 237)}...`
+      : value
+  const currentText =
+    typeof currentMessage === 'string' ? currentMessage.trim() : ''
+  const historyMessages = Array.isArray(conversationHistory)
+    ? conversationHistory.filter(
+        (entry) =>
+          (entry?.role === 'assistant' || entry?.role === 'user') &&
+          typeof entry.message_content === 'string',
+      )
+    : []
+  const questionsInHistory = new Set(
+    historyMessages
+      .filter(({ role }) => role === 'assistant')
+      .map(({ message_content }) => message_content.trim()),
+  )
+  const answersInHistory = new Set()
+  for (let index = 0; index < historyMessages.length - 1; index += 1) {
+    const question = historyMessages[index]
+    const answer = historyMessages[index + 1]
+    if (question.role === 'assistant' && answer.role === 'user') {
+      answersInHistory.add(
+        JSON.stringify([
+          question.message_content.trim(),
+          answer.message_content.trim(),
+        ]),
+      )
+    }
+  }
+  const recordedAnswers = state.confirmedAnswers.slice(-8)
+  const rawAnswers = new Set()
+  const formatPatientText = (value) => {
+    if (typeof value !== 'string' || !value.trim()) {
+      return ''
+    }
+    const text = value.trim()
+    if (currentText && text === currentText) {
+      return 'current patient message above'
+    }
+    if (rawAnswers.has(text)) {
+      return 'same patient statement as above'
+    }
+    rawAnswers.add(text)
+    return text
+  }
+
+  const originalComplaint =
+    currentText && state.originalComplaint.trim() === currentText
+      ? 'current patient message above'
+      : excerpt(state.originalComplaint)
+  if (
+    originalComplaint === excerpt(state.originalComplaint) &&
+    state.originalComplaint.length <= 240
+  ) {
+    rawAnswers.add(state.originalComplaint.trim())
+  }
+
+  const answers = recordedAnswers
+    .filter(({ question, answer }) => {
+      const questionText =
+        typeof question === 'string' ? question.trim() : ''
+      const answerText = typeof answer === 'string' ? answer.trim() : ''
+      const answerPair = JSON.stringify([questionText, answerText])
+      return (
+        !answersInHistory.has(answerPair) &&
+        !(
+          currentText &&
+          answerText === currentText &&
+          questionsInHistory.has(questionText)
+        )
+      )
+    })
+    .map(({ question, answer }) => {
+      const answerText =
+        currentText && answer?.trim() === currentText
+          ? 'current patient message above'
+          : answer
+      if (
+        typeof answerText === 'string' &&
+        answerText !== 'current patient message above'
+      ) {
+        rawAnswers.add(answerText.trim())
+      }
+      return `Q: ${excerpt(question)} A: ${answerText}`
+    })
+
+  const currentSymptoms = state.reportedSymptoms.slice(-12).map((symptom) =>
+    state.originalComplaint.length <= 240 &&
+    state.originalComplaint.trim() === symptom.trim()
+      ? 'same as original complaint'
+      : formatPatientText(symptom),
+  )
+  const warningSymptoms = state.activeWarningSymptoms ?? []
+  const resolvedSymptoms = state.resolvedSymptoms
+    .slice(-12)
+    .map(formatPatientText)
+
+  const topicAnswers = getOllamaTopicAnswers(state)
+  const latestByTopic = new Map(
+    topicAnswers.map(({ topic, value }) => [topic, value]),
+  )
+  const latestCorrections = new Map()
+  for (const correction of state.corrections.slice(-12)) {
+    if (isOllamaCorrectionForTopic(correction)) {
+      latestCorrections.set(correction.topic, correction)
+    }
+  }
+  const latestValues = topicAnswers.map(({ topic, value }) => {
+    const correction = latestCorrections.get(topic)
+    return correction && correction.previous !== undefined
+      ? `${topic}: ${value} (corrected from ${correction.previous})`
+      : `${topic}: ${value}`
+  })
+  for (const [topic, correction] of latestCorrections) {
+    if (!latestByTopic.has(topic)) {
+      latestValues.push(`${topic}: ${correction.corrected}`)
+    }
+  }
+
+  const answerQuestions = new Set(
+    recordedAnswers.map(({ question }) => question.trim()),
+  )
+  const pendingQuestions = state.unansweredQuestions
+    .slice(-8)
+    .map(({ question }) => question.trim())
+  const pendingQuestionSet = new Set(pendingQuestions)
+  const previousQuestions = [
+    ...new Set(
+      state.questionsAsked
+        .slice(-8)
+        .map((question) => question.trim())
+        .filter(
+          (question) =>
+            !pendingQuestionSet.has(question) &&
+            !answerQuestions.has(question) &&
+            !questionsInHistory.has(question),
+        ),
+    ),
+  ]
+
+  const knownTopics = new Set(
+    topicAnswers
+      .filter(({ value }) => value !== 'unknown' && value !== 'reported')
+      .map(({ topic }) => topic),
+  )
+  const unknowns = state.unknownInformation.slice(-24).flatMap(
+    ({ question, detail, topics = [] }) => {
+      const unresolvedTopics = topics.filter((topic) => !knownTopics.has(topic))
+      if (topics.length > 0 && unresolvedTopics.length === 0) {
+        return []
+      }
+      const topicLabel =
+        unresolvedTopics.length > 0 ? unresolvedTopics.join(', ') : question
+      const answerIsCurrent = currentText && detail?.trim() === currentText
+      const answerIsRecorded = recordedAnswers.some(
+        (answer) => answer.answer?.trim() === detail?.trim(),
+      )
+      const detailLabel =
+        answerIsCurrent
+          ? 'response in current patient message'
+          : answerIsRecorded
+            ? 'response in answers above'
+            : detail
+              ? formatPatientText(detail)
+              : 'not known'
+      const questionLabel = answerQuestions.has(question.trim())
+        ? ''
+        : `; question: ${excerpt(question)}`
+      return [`${topicLabel}: unknown (${detailLabel})${questionLabel}`]
+    },
+  )
+
+  const correctionDetails = []
+  for (const correction of latestCorrections.values()) {
+    const detail = correction.detail?.trim()
+    if (!detail || (currentText && detail === currentText)) {
+      continue
+    }
+    if (rawAnswers.has(detail)) {
+      correctionDetails.push(`${correction.topic}: detail in answer above`)
+    } else {
+      rawAnswers.add(detail)
+      correctionDetails.push(`${correction.topic}: ${detail}`)
+    }
+  }
+
+  const additionalDetails = []
+  for (const { answer } of topicAnswers) {
+    if (
+      answer?.trim() &&
+      !(currentText && answer.trim() === currentText) &&
+      !rawAnswers.has(answer.trim())
+    ) {
+      rawAnswers.add(answer.trim())
+      additionalDetails.push(answer.trim())
+    }
+  }
+
+  const sections = [
+    '[Application-maintained interview summary; transcript-derived, not a new patient statement.]',
+    `Original complaint: ${originalComplaint}`,
+    state.bodyParts.length > 0
+      ? `Body part(s): ${state.bodyParts.slice(-24).join('; ')}`
+      : '',
+    currentSymptoms.length > 0
+      ? `Current symptoms: ${currentSymptoms.join('; ')}`
+      : '',
+    warningSymptoms.length > 0
+      ? `Active warning signs: ${warningSymptoms.join('; ')}`
+      : '',
+    resolvedSymptoms.length > 0
+      ? `Resolved symptoms: ${resolvedSymptoms.join('; ')}`
+      : '',
+    answers.length > 0 ? `Answers to date: ${answers.join('; ')}` : '',
+    latestValues.length > 0
+      ? `Latest confirmed values: ${latestValues.join('; ')}`
+      : '',
+    state.confirmedNegativeSymptoms.length > 0
+      ? `Confirmed negative symptoms: ${state.confirmedNegativeSymptoms.join('; ')}`
+      : '',
+    unknowns.length > 0 ? `Unknown details: ${unknowns.join('; ')}` : '',
+    pendingQuestions.length > 0
+      ? `Pending question(s): ${pendingQuestions.join('; ')}`
+      : '',
+    previousQuestions.length > 0
+      ? `Questions already asked: ${previousQuestions
+          .slice(-8)
+          .map(excerpt)
+          .join('; ')}`
+      : '',
+    correctionDetails.length > 0
+      ? `Correction details: ${correctionDetails.join('; ')}`
+      : '',
+    additionalDetails.length > 0
+      ? `Additional patient details: ${additionalDetails.join('; ')}`
+      : '',
+  ]
+
+  return sections.filter(Boolean).join('\n')
 }
 
 export function buildClinicalRetrievalQuery(message, state) {
@@ -1394,6 +1956,139 @@ function collectUrgentClinicalSignals(message, history) {
   }
 
   return signals
+}
+
+function getActiveOllamaWarningSymptoms(history) {
+  const signals = collectUrgentClinicalSignals('', history)
+  const uncertainSignals = getUncertainOllamaWarningSignals(history)
+  return [...signals.entries()].flatMap(([signal, locations]) => {
+    const label = OLLAMA_WARNING_SIGNAL_LABELS[signal]
+    if (!label) {
+      return []
+    }
+
+    const activeLocations = [...locations.entries()]
+      .filter(
+        ([location, active]) =>
+          active &&
+          !uncertainSignals.has(`${signal}:${location}`),
+      )
+      .map(([location]) => location)
+    if (activeLocations.length === 0) {
+      return []
+    }
+
+    const locationLabel =
+      activeLocations.length <= 3
+        ? activeLocations.join(', ')
+        : `${activeLocations.slice(0, 3).join(', ')} and other areas`
+    return [`${label} (${locationLabel})`]
+  })
+}
+
+function getUncertainOllamaWarningSignals(history) {
+  const entries = Array.isArray(history) ? history : []
+  const userEntries = entries.filter((entry) => entry?.role === 'user')
+  const complaintStart = findComplaintStart(userEntries)
+  const relevantUserEntries =
+    complaintStart >= 0 ? userEntries.slice(complaintStart) : userEntries
+  const conversationStart = entries.indexOf(relevantUserEntries[0])
+  const relevantEntries =
+    conversationStart >= 0 ? entries.slice(conversationStart) : entries
+  const uncertainSignals = new Set()
+  const warningSignals = new Set(['coldLimb', 'discoloredLimb'])
+  let latestBodyPart = ''
+
+  for (const entry of relevantEntries) {
+    if (entry?.role !== 'user') {
+      continue
+    }
+
+    const text = removeQuotedClinicalText(messageText(entry))
+    const sentences = text.match(/[^.!?;\n]+/g) ?? []
+    const statements = sentences.flatMap((sentence) =>
+      sentence.split(/\b(?:but|however|although|except)\b/i),
+    )
+    for (const statement of statements) {
+      if (isHypotheticalClinicalStatement(statement)) {
+        continue
+      }
+
+      const bodyParts = getUrgentBodyParts(statement)
+      const bodyPart = bodyParts.at(-1)
+      if (bodyPart) {
+        latestBodyPart = bodyPart
+      }
+
+      const location =
+        bodyPart ||
+        (/\bjoint\b/i.test(statement) ? 'joint' : latestBodyPart) ||
+        'unspecified'
+      if (isExplicitResolution(statement)) {
+        for (const signal of warningSignals) {
+          uncertainSignals.delete(`${signal}:${location}`)
+        }
+      }
+
+      for (const signal of warningSignals) {
+        const pattern = URGENT_SIGNAL_PATTERNS.find(
+          ([name]) => name === signal,
+        )?.[1]
+        if (!pattern) {
+          continue
+        }
+
+        const matches = statement.matchAll(new RegExp(pattern.source, 'gi'))
+        for (const match of matches) {
+          const signalLocation = getUrgentSignalLocation(
+            statement,
+            match.index,
+            latestBodyPart,
+          )
+          const key = `${signal}:${signalLocation}`
+          if (
+            isExplicitlyDeniedSignal(statement, match) ||
+            isHistoricalClinicalStatement(statement)
+          ) {
+            uncertainSignals.delete(key)
+          } else if (isUncertainOllamaWarningMention(statement, match)) {
+            uncertainSignals.add(key)
+          } else {
+            uncertainSignals.delete(key)
+          }
+        }
+      }
+    }
+  }
+
+  return uncertainSignals
+}
+
+function isUncertainOllamaWarningMention(statement, match) {
+  const resetPattern = /\b(?:actually|correction|i meant|i mean|sorry)\b/gi
+  const resetPositions = [...statement.matchAll(resetPattern)].map(
+    (reset) => reset.index + reset[0].length,
+  )
+  const contextStart = Math.max(
+    0,
+    ...resetPositions.filter((position) => position < match.index),
+  )
+  const before = statement.slice(
+    Math.max(contextStart, match.index - 80),
+    match.index,
+  )
+  const after = statement.slice(
+    match.index + match[0].length,
+    match.index + match[0].length + 45,
+  )
+  return (
+    /\b(?:maybe|possibly|perhaps|might|may|could|if|i think|i suspect|not sure|unsure|don't know|do not know|can't tell|cannot tell)\b[\s\S]{0,80}$/i.test(
+      before,
+    ) ||
+    /^\s*(?:,\s*)?(?:maybe|possibly|perhaps|i think|i suspect|not sure|unsure|don't know|do not know|can't tell|cannot tell)\b/i.test(
+      after,
+    )
+  )
 }
 
 function isUncertainUrgentMention(statement, signal, match) {

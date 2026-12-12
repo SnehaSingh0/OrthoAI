@@ -182,10 +182,23 @@ test('all supported providers receive adaptive instructions and current orthoped
           const instructions = getSystemInstruction(providerName, request)
           const conversation = getConversationText(providerName, request)
 
-          assert.match(instructions, /There is no fixed number of questions/i)
-          assert.match(instructions, /Ask only for missing details/i)
-          assert.match(instructions, /stop interviewing/i)
-          assert.match(instructions, /Treat every unstated detail as unknown/i)
+          const adaptiveInstructionRequirements =
+            providerName === 'ollama'
+              ? [
+                  /No fixed question count/i,
+                  /Ask only for missing facts that could change assessment/i,
+                  /Stop when sufficient; don't ask irrelevant questions/i,
+                  /Omission is unknown, not negative/i,
+                ]
+              : [
+                  /There is no fixed number of questions/i,
+                  /Ask only for missing details/i,
+                  /stop interviewing/i,
+                  /Treat every unstated detail as unknown/i,
+                ]
+          for (const requirement of adaptiveInstructionRequirements) {
+            assert.match(instructions, requirement)
+          }
           assert.match(conversation, new RegExp(complaint.complaint, 'i'))
           assert.match(conversation, new RegExp(complaint.question, 'i'))
           assert.match(conversation, new RegExp(complaint.answer, 'i'))

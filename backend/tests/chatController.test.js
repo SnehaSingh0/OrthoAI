@@ -22,6 +22,10 @@ import {
 import { createRetrievalService } from '../src/services/rag/retrievalService.js'
 import { RAGServiceError } from '../src/services/rag/ragError.js'
 import {
+  buildClinicalInterviewState,
+  formatClinicalInterviewContext,
+} from '../src/services/clinicalInterviewGuard.js'
+import {
   MAX_CHAT_MESSAGE_CHARACTERS,
   MAX_CONTEXT_HISTORY_CHARACTERS,
   MAX_OUTPUT_TOKENS,
@@ -293,6 +297,59 @@ test('preserves an earlier warning sign when the clinical-history window is reac
       name: 'gemini',
       supportsRag: false,
       getModelName: () => 'test-gemini-model',
+    },
+    repository: {
+      async prepareGuestMessage() {
+        return conversationId
+      },
+      async getGuestConversationMessages(options) {
+        historyRequests.push(options)
+        return options.limit ? fullHistory.slice(-100) : fullHistory
+      },
+      async saveAssistantMessage() {},
+    },
+    async generateResponse() {
+      generated = true
+      return 'A model response.'
+    },
+  })
+  const response = createResponse()
+
+  await handler(
+    {
+      body: { message: prompt, guestSessionId, conversationId },
+    },
+    response,
+  )
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(historyRequests.length, 2)
+  assert.equal(generated, false)
+  assert.match(response.body.reply, /urgent same-day medical care/i)
+  assert.match(response.body.reply, /after an injury/i)
+})
+
+test('preserves an earlier warning sign for Ollama when the history window is reached', async () => {
+  const prompt = 'My ankle is still painful.'
+  const fullHistory = [
+    { role: 'user', message_content: "I fell and can't bear weight on my ankle." },
+    { role: 'assistant', message_content: 'When did the fall happen?' },
+    { role: 'user', message_content: 'Yesterday.' },
+  ]
+  for (let index = 0; index < 60; index += 1) {
+    fullHistory.push(
+      { role: 'assistant', message_content: 'Understood.' },
+      { role: 'user', message_content: 'Okay.' },
+    )
+  }
+  fullHistory.push({ role: 'user', message_content: prompt })
+  const historyRequests = []
+  let generated = false
+  const handler = createPostChatMessage({
+    provider: {
+      name: 'ollama',
+      supportsRag: false,
+      getModelName: () => 'test-ollama-model',
     },
     repository: {
       async prepareGuestMessage() {
@@ -1804,13 +1861,15 @@ test('retains the shared token budget for forced Ollama clinical assessments', a
     },
   ]
   let generationOptions
+  let generationMessage
   const handler = createPostChatMessage({
     provider: {
       name: 'ollama',
       supportsRag: false,
       getModelName: () => 'granite4:3b',
-      async *streamResponse(_message, _history, _references, _attachments, options) {
+      async *streamResponse(message, _history, _references, _attachments, options) {
         generationOptions = options
+        generationMessage = message
         yield 'A cautious preliminary assessment.'
       },
     },
@@ -1841,6 +1900,60 @@ test('retains the shared token budget for forced Ollama clinical assessments', a
   assert.equal(response.writableEnded, true)
   assert.equal(generationOptions.maxOutputTokens, MAX_OUTPUT_TOKENS)
   assert.ok(generationOptions.signal instanceof AbortSignal)
+  assert.match(generationMessage, /^\[Assessment due: stop routine questions/m)
+  assert.match(generationMessage, /preserve uncertainty, confirmed negatives, and unknowns/)
+})
+
+test('keeps the existing full assessment guard for non-Ollama providers', async () => {
+  const history = [
+    { role: 'user', message_content: 'My knee has ached for five days.' },
+    { role: 'assistant', message_content: 'How severe is the pain?' },
+    { role: 'user', message_content: 'It is moderate, about 4 out of 10.' },
+    { role: 'assistant', message_content: 'Can you walk normally?' },
+    {
+      role: 'user',
+      message_content: 'I can walk normally, but stairs make it worse.',
+    },
+  ]
+  let generationMessage
+  const handler = createPostChatMessage({
+    provider: {
+      name: 'gemini',
+      supportsRag: false,
+      getModelName: () => 'test-gemini-model',
+      async *streamResponse(message) {
+        generationMessage = message
+        yield 'A cautious preliminary assessment.'
+      },
+    },
+    repository: {
+      async prepareGuestMessage() {
+        return conversationId
+      },
+      async getGuestConversationMessages() {
+        return history
+      },
+      async saveAssistantMessage() {},
+    },
+  })
+
+  await handler(
+    {
+      headers: { accept: 'text/event-stream' },
+      body: {
+        message: 'Based on what I told you, what might be causing the pain?',
+        guestSessionId,
+        conversationId,
+      },
+    },
+    createStreamingResponse(),
+  )
+
+  assert.match(
+    generationMessage,
+    /^\[Application assessment guard: Stop routine questions now\./m,
+  )
+  assert.doesNotMatch(generationMessage, /^\[Assessment due:/m)
 })
 
 test('sends a safe SSE error and does not persist an incomplete assistant response', async () => {
@@ -3273,4 +3386,103 @@ test('uses conversation context for an affirmative answer without repeating retr
   assert.deepEqual(rag.calls, { embedding: 0, vectorSearch: 0 })
   assert.equal(generationCalls, 1)
   assert.deepEqual(response.body.sources, [])
+})
+
+test('uses compact continuity context only for Ollama', async () => {
+  const history = [
+    { role: 'user', message_content: 'My knee has been hurting.' },
+    { role: 'assistant', message_content: 'Which side is affected?' },
+    { role: 'user', message_content: 'yes' },
+  ]
+  let generatedMessage
+  let generatedHistory
+  const handler = createPostChatMessage({
+    provider: {
+      name: 'ollama',
+      supportsRag: false,
+      getModelName: () => 'test-ollama-model',
+    },
+    repository: {
+      async prepareGuestMessage() {
+        return conversationId
+      },
+      async getGuestConversationMessages() {
+        return history
+      },
+      async saveAssistantMessage() {},
+    },
+    async generateResponse(message, conversationHistory) {
+      generatedMessage = message
+      generatedHistory = conversationHistory
+      return 'Thanks. Which knee is affected?'
+    },
+  })
+  const response = createResponse()
+
+  await handler(
+    { body: { message: 'yes', guestSessionId, conversationId } },
+    response,
+  )
+
+  assert.equal(response.statusCode, 200)
+  assert.match(
+    generatedMessage,
+    /^yes\n\n\[Application-maintained interview summary;/,
+  )
+  assert.doesNotMatch(
+    generatedMessage,
+    /Answers to date: Q: Which side is affected/,
+  )
+  assert.match(generatedMessage, /side: unknown/)
+  assert.equal(generatedMessage.split(/\byes\b/gi).length - 1, 1)
+  assert.deepEqual(generatedHistory, history.slice(0, -1))
+  assert.ok(
+    generatedHistory.some(
+      ({ role, message_content }) =>
+        role === 'assistant' && message_content === 'Which side is affected?',
+    ),
+  )
+})
+
+test('keeps legacy continuity prompts unchanged for Gemini and Groq', async () => {
+  const history = [
+    { role: 'user', message_content: 'My knee has been hurting.' },
+    { role: 'assistant', message_content: 'Which side is affected?' },
+    { role: 'user', message_content: 'yes' },
+  ]
+  const state = buildClinicalInterviewState(history)
+  const expectedMessage = `yes\n\n${formatClinicalInterviewContext(state)}`
+
+  for (const providerName of ['gemini', 'groq']) {
+    let generatedMessage
+    const handler = createPostChatMessage({
+      provider: {
+        name: providerName,
+        supportsRag: false,
+        getModelName: () => `test-${providerName}-model`,
+      },
+      repository: {
+        async prepareGuestMessage() {
+          return conversationId
+        },
+        async getGuestConversationMessages() {
+          return history
+        },
+        async saveAssistantMessage() {},
+      },
+      async generateResponse(message) {
+        generatedMessage = message
+        return 'Thanks. Which knee is affected?'
+      },
+    })
+    const response = createResponse()
+
+    await handler(
+      { body: { message: 'yes', guestSessionId, conversationId } },
+      response,
+    )
+
+    assert.equal(response.statusCode, 200, providerName)
+    assert.equal(generatedMessage, expectedMessage, providerName)
+  }
 })

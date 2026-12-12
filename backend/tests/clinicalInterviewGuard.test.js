@@ -2,12 +2,15 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import { createPostChatMessage } from '../src/controllers/chatController.js'
+import { buildConversationMessages } from '../src/services/ai/conversationFormatter.js'
+import { OLLAMA_SYSTEM_INSTRUCTION } from '../src/services/ai/systemInstruction.js'
 import {
   buildClinicalRetrievalQuery,
   buildClinicalInterviewState,
   createCautiousClinicalAssessment,
   enforceClinicalFollowUpPolicy,
   formatClinicalInterviewContext,
+  formatOllamaClinicalInterviewContext,
   getEpisodeTransitionClarification,
   getForcedClinicalAssessment,
   getUrgentClinicalAssessment,
@@ -312,6 +315,295 @@ test('a corrected injury date is the latest time-course detail', () => {
     correction,
   )
   assert.match(context, /Friday, not Wednesday/i)
+})
+
+test('formats multiple facts by topic without treating a corrected side as severity or movement', () => {
+  const answer =
+    '6 out of 10 and difficult to raise. Actually, I meant the left shoulder.'
+  const history = [
+    {
+      role: 'user',
+      message_content:
+        'My right shoulder has hurt for two weeks after reaching overhead.',
+    },
+    { role: 'assistant', message_content: 'Which side is affected?' },
+    { role: 'user', message_content: 'Right.' },
+  ]
+  for (let index = 0; index < 12; index += 1) {
+    history.push(
+      { role: 'assistant', message_content: 'Understood.' },
+      { role: 'user', message_content: 'Okay.' },
+    )
+  }
+  history.push(
+    { role: 'assistant', message_content: 'How severe is the pain?' },
+    { role: 'user', message_content: answer },
+  )
+
+  const state = buildClinicalInterviewState(history)
+  const summary = formatOllamaClinicalInterviewContext(state, answer)
+
+  assert.match(summary, /severity: 6\/10/i)
+  assert.match(summary, /range_of_motion: difficult to raise/i)
+  assert.match(summary, /side: left \(corrected from right\)/i)
+  assert.match(summary, /time_course: two weeks/i)
+  assert.doesNotMatch(summary, /severity: left|range_of_motion: left/i)
+  assert.match(summary, /Q: How severe is the pain\? A: current patient message above/)
+  assert.equal(summary.split(answer).length - 1, 0)
+})
+
+test('uses the latest explicit severity correction', () => {
+  const answer = '6 out of 10. Actually, I meant 8 out of 10.'
+  const state = buildClinicalInterviewState([
+    { role: 'user', message_content: 'My shoulder hurts.' },
+    { role: 'assistant', message_content: 'How severe is the pain?' },
+    { role: 'user', message_content: answer },
+  ])
+  const summary = formatOllamaClinicalInterviewContext(state, answer)
+
+  assert.match(summary, /severity: 8\/10/i)
+  assert.doesNotMatch(summary, /severity: 6\/10/i)
+})
+
+test('does not treat a severity comparison as a correction', () => {
+  const answer = 'The pain is 6 out of 10 rather than 2 out of 10.'
+  const state = buildClinicalInterviewState([
+    { role: 'user', message_content: 'My shoulder hurts.' },
+    { role: 'assistant', message_content: 'How severe is the pain?' },
+    { role: 'user', message_content: answer },
+  ])
+  const summary = formatOllamaClinicalInterviewContext(state, answer)
+
+  assert.match(summary, /severity: 6\/10/i)
+  assert.doesNotMatch(summary, /severity: 2\/10/i)
+})
+
+test('uses the latest explicit movement correction', () => {
+  const answer = "I can't raise it. Actually, I can raise it normally now."
+  const state = buildClinicalInterviewState([
+    { role: 'user', message_content: 'My shoulder hurts.' },
+    { role: 'assistant', message_content: 'Can you raise your arm?' },
+    { role: 'user', message_content: answer },
+  ])
+  const summary = formatOllamaClinicalInterviewContext(state, answer)
+
+  assert.match(summary, /range_of_motion: normal/i)
+  assert.doesNotMatch(summary, /range_of_motion: can't raise/i)
+
+  const correctedAfterUncertainty =
+    "I am not sure if I can raise it. Actually, I can raise it normally now."
+  const correctedState = buildClinicalInterviewState([
+    { role: 'user', message_content: 'My shoulder hurts.' },
+    { role: 'assistant', message_content: 'Can you raise your arm?' },
+    { role: 'user', message_content: correctedAfterUncertainty },
+  ])
+  const correctedSummary = formatOllamaClinicalInterviewContext(
+    correctedState,
+    correctedAfterUncertainty,
+  )
+
+  assert.match(correctedSummary, /range_of_motion: normal/i)
+})
+
+test('uses a later movement statement after a contrast while preserving other topics', () => {
+  const answer = "I can't raise it but I can raise it now."
+  const history = [
+    { role: 'user', message_content: 'My right shoulder hurts.' },
+    { role: 'assistant', message_content: 'How severe is the pain?' },
+    { role: 'user', message_content: '6 out of 10.' },
+    { role: 'assistant', message_content: 'Can you raise your arm?' },
+    { role: 'user', message_content: answer },
+  ]
+  const state = buildClinicalInterviewState(history)
+  const summary = formatOllamaClinicalInterviewContext(state, answer)
+
+  assert.match(summary, /range_of_motion: able to raise/i)
+  assert.match(summary, /severity: 6\/10/i)
+  assert.match(summary, /side: right/i)
+  assert.doesNotMatch(summary, /range_of_motion: can't raise/i)
+
+  const explicitAfterUncertainty =
+    "I am not sure if I can raise it, but I can raise it now."
+  const uncertainHistory = [
+    { role: 'user', message_content: 'My shoulder hurts.' },
+    { role: 'assistant', message_content: 'Can you raise your arm?' },
+    { role: 'user', message_content: explicitAfterUncertainty },
+  ]
+  const uncertainSummary = formatOllamaClinicalInterviewContext(
+    buildClinicalInterviewState(uncertainHistory),
+    explicitAfterUncertainty,
+  )
+
+  assert.match(uncertainSummary, /range_of_motion: able to raise/i)
+})
+
+test('uses the latest explicit time-course correction', () => {
+  const answer =
+    'It began two weeks ago. Actually, it began three weeks ago.'
+  const state = buildClinicalInterviewState([
+    { role: 'user', message_content: 'My shoulder hurts.' },
+    { role: 'assistant', message_content: 'When did the pain start?' },
+    { role: 'user', message_content: answer },
+  ])
+  const summary = formatOllamaClinicalInterviewContext(state, answer)
+
+  assert.match(summary, /time_course: three weeks/i)
+  assert.doesNotMatch(summary, /time_course: two weeks/i)
+})
+
+test('keeps an uncertain latest correction unknown', () => {
+  const answer = '6 out of 10. Actually, I am not sure.'
+  const state = buildClinicalInterviewState([
+    { role: 'user', message_content: 'My shoulder hurts.' },
+    { role: 'assistant', message_content: 'How severe is the pain?' },
+    { role: 'user', message_content: answer },
+  ])
+  const summary = formatOllamaClinicalInterviewContext(state, answer)
+
+  assert.match(summary, /severity: unknown/i)
+  assert.doesNotMatch(summary, /severity: 6\/10/i)
+})
+
+test('keeps clear values for one topic when another topic is uncertain', () => {
+  const answer = '6 out of 10, but I am not sure if I can raise it.'
+  const state = buildClinicalInterviewState([
+    { role: 'user', message_content: 'My shoulder hurts.' },
+    { role: 'assistant', message_content: 'How severe is the pain?' },
+    { role: 'user', message_content: answer },
+  ])
+  const summary = formatOllamaClinicalInterviewContext(state, answer)
+
+  assert.match(summary, /severity: 6\/10/i)
+  assert.match(summary, /range_of_motion: unknown/i)
+})
+
+test('keeps short answers tied to their preceding question and ambiguous answers unknown', () => {
+  const question = 'Which side is affected?'
+  const history = [
+    { role: 'user', message_content: 'My knee has been hurting.' },
+    { role: 'assistant', message_content: question },
+    { role: 'user', message_content: 'yes' },
+  ]
+  const state = buildClinicalInterviewState(history)
+  const summary = formatOllamaClinicalInterviewContext(state, 'yes')
+
+  assert.match(summary, /Q: Which side is affected\? A: current patient message above/)
+  assert.match(summary, /side: unknown/)
+  assert.match(summary, /response in current patient message/)
+  assert.doesNotMatch(summary, /Latest confirmed values: side: yes/i)
+})
+
+test('does not repeat an answered question in the Ollama interview summary', () => {
+  const question = 'Which side is affected?'
+  const history = [
+    { role: 'user', message_content: 'My shoulder hurts.' },
+    { role: 'assistant', message_content: question },
+    { role: 'user', message_content: 'Left.' },
+  ]
+  const summary = formatOllamaClinicalInterviewContext(
+    buildClinicalInterviewState(history),
+    'Left.',
+  )
+
+  assert.match(summary, /Answers to date: Q: Which side is affected\? A:/)
+  assert.match(summary, /Latest confirmed values: side: left/)
+  assert.doesNotMatch(summary, /Questions already asked:.*Which side is affected/)
+})
+
+test('omits questions already preserved verbatim in Ollama conversation history', () => {
+  const question = 'Did the pain start after a specific activity?'
+  const state = buildClinicalInterviewState([
+    { role: 'user', message_content: 'My knee hurts.' },
+  ])
+  state.questionsAsked = [question]
+
+  const summary = formatOllamaClinicalInterviewContext(
+    state,
+    'It still hurts.',
+    [{ role: 'assistant', message_content: question }],
+  )
+
+  assert.match(summary, /Original complaint: My knee hurts/)
+  assert.doesNotMatch(summary, /Questions already asked:/)
+})
+
+test('keeps resolved symptoms separate from current symptoms in Ollama context', () => {
+  const history = [
+    { role: 'user', message_content: 'My knee has been painful and swollen.' },
+    { role: 'assistant', message_content: 'Has the swelling changed?' },
+    {
+      role: 'user',
+      message_content: 'The pain has stopped, but swelling remains.',
+    },
+  ]
+  const state = buildClinicalInterviewState(history)
+  const summary = formatOllamaClinicalInterviewContext(
+    state,
+    'The pain has stopped, but swelling remains.',
+  )
+
+  assert.match(summary, /Current symptoms: swelling remains\./i)
+  assert.match(summary, /Resolved symptoms: current patient message above/i)
+  assert.doesNotMatch(summary, /Current symptoms:.*pain has stopped/i)
+})
+
+test('preserves explicit negatives and correction state without repeating the raw correction', () => {
+  const correction = 'Actually, left, not right.'
+  const history = [
+    { role: 'user', message_content: 'My wrist hurts.' },
+    { role: 'assistant', message_content: 'Which side is affected?' },
+    { role: 'user', message_content: 'Right.' },
+    { role: 'assistant', message_content: 'Have you noticed swelling?' },
+    { role: 'user', message_content: 'No.' },
+    { role: 'assistant', message_content: 'Which side did you say?' },
+    { role: 'user', message_content: correction },
+  ]
+  const state = buildClinicalInterviewState(history)
+  const summary = formatOllamaClinicalInterviewContext(state, correction)
+
+  assert.match(summary, /Confirmed negative symptoms: swelling/i)
+  assert.match(summary, /side: left \(corrected from right\)/i)
+  assert.match(summary, /Q: Which side did you say\? A: current patient message above/)
+  assert.equal(summary.split(correction).length - 1, 0)
+})
+
+test('Ollama prompt construction deduplicates raw correction text while preserving the original answer', () => {
+  const answer =
+    '6 out of 10 and difficult to raise. Actually, I meant the left shoulder.'
+  const history = [
+    {
+      role: 'user',
+      message_content:
+        'My right shoulder has hurt for two weeks after reaching overhead.',
+    },
+    { role: 'assistant', message_content: 'Which side is affected?' },
+    { role: 'user', message_content: 'Right.' },
+    { role: 'assistant', message_content: 'How severe is the pain?' },
+    { role: 'user', message_content: answer },
+  ]
+  const state = buildClinicalInterviewState(history)
+  const legacySummary = formatClinicalInterviewContext(state)
+  const ollamaSummary = formatOllamaClinicalInterviewContext(state, answer)
+  const providerHistory = history.slice(-20, -1)
+  const buildPromptMessages = (summary) => [
+    { role: 'system', content: OLLAMA_SYSTEM_INSTRUCTION },
+    ...buildConversationMessages(`${answer}\n\n${summary}`, providerHistory),
+  ]
+  const legacyMessages = buildPromptMessages(legacySummary)
+  const ollamaMessages = buildPromptMessages(ollamaSummary)
+  const countRawAnswer = (messages) =>
+    messages.reduce(
+      (count, { content }) => count + content.split(answer).length - 1,
+      0,
+    )
+  const contentCharacters = (messages) =>
+    messages.reduce((total, { content }) => total + content.length, 0)
+
+  assert.equal(legacySummary.split(answer).length - 1, 6)
+  assert.equal(countRawAnswer(legacyMessages), 7)
+  assert.equal(countRawAnswer(ollamaMessages), 1)
+  assert.ok(ollamaSummary.length < legacySummary.length)
+  assert.ok(contentCharacters(ollamaMessages) < contentCharacters(legacyMessages))
 })
 
 test('an uncertain reply does not erase a confirmed denial, and a later denial resolves unknown', () => {
@@ -1069,6 +1361,100 @@ test('warning signs from earlier turns remain active unless corrected', () => {
   assert.match(reply, /after an injury/i)
 })
 
+test('retains active warning signs when ordinary symptoms exceed the summary limit', () => {
+  const warning = 'My hand has turned blue and feels cold.'
+  const history = [
+    { role: 'user', message_content: 'My knee has been aching for several days.' },
+    { role: 'assistant', message_content: 'When did the knee pain start?' },
+    { role: 'user', message_content: 'Three days ago.' },
+    { role: 'user', message_content: warning },
+  ]
+  for (let index = 1; index <= 13; index += 1) {
+    history.push(
+      { role: 'assistant', message_content: 'How is the knee now?' },
+      {
+        role: 'user',
+        message_content: `My knee aches after activity ${index}.`,
+      },
+    )
+  }
+
+  const currentMessage = history.at(-1).message_content
+  const summary = formatOllamaClinicalInterviewContext(
+    buildClinicalInterviewState(history),
+    currentMessage,
+  )
+
+  assert.match(summary, /Active warning signs:.*cold limb \(hand\)/i)
+  assert.match(summary, /Active warning signs:.*discolored limb \(hand\)/i)
+  assert.doesNotMatch(summary, /Current symptoms:.*turned blue/i)
+  assert.doesNotMatch(summary, /Current symptoms:.*activity 1\./i)
+  assert.match(
+    getUrgentClinicalAssessment(currentMessage, history),
+    /circulation or nerve problem/i,
+  )
+
+  const resolvedHistory = [
+    { role: 'user', message_content: warning },
+    { role: 'user', message_content: 'My hand is back to normal now.' },
+  ]
+  const resolvedSummary = formatOllamaClinicalInterviewContext(
+    buildClinicalInterviewState(resolvedHistory),
+    resolvedHistory.at(-1).message_content,
+  )
+  assert.doesNotMatch(resolvedSummary, /Active warning signs:/i)
+})
+
+test('does not present uncertain or hypothetical limb warnings as confirmed in Ollama summaries', () => {
+  const historyFor = (statement) => [
+    { role: 'user', message_content: 'My shoulder has been aching.' },
+    { role: 'assistant', message_content: 'What have you noticed?' },
+    { role: 'user', message_content: statement },
+  ]
+  const warningLine = (history) =>
+    formatOllamaClinicalInterviewContext(
+      buildClinicalInterviewState(history),
+      history.at(-1).message_content,
+    )
+
+  for (const statement of [
+    'Maybe my hand is blue and feels cold.',
+    'I think my fingers might be turning blue.',
+    'If my hand were blue and cold, would that be urgent?',
+  ]) {
+    assert.doesNotMatch(
+      warningLine(historyFor(statement)),
+      /Active warning signs:/i,
+      statement,
+    )
+  }
+
+  const clearReport = 'My hand is blue and feels cold.'
+  const clearHistory = historyFor(clearReport)
+  assert.match(warningLine(clearHistory), /Active warning signs:.*cold limb \(hand\)/i)
+  assert.match(warningLine(clearHistory), /Active warning signs:.*discolored limb \(hand\)/i)
+
+  const unrelatedNegativeHistory = [
+    ...clearHistory,
+    { role: 'assistant', message_content: 'Do you have a fever?' },
+    { role: 'user', message_content: 'I do not have a fever.' },
+  ]
+  assert.match(
+    warningLine(unrelatedNegativeHistory),
+    /Active warning signs:.*cold limb \(hand\)/i,
+  )
+  assert.match(
+    warningLine(unrelatedNegativeHistory),
+    /Active warning signs:.*discolored limb \(hand\)/i,
+  )
+
+  const resolvedHistory = [
+    ...clearHistory,
+    { role: 'user', message_content: 'My hand is back to normal now.' },
+  ]
+  assert.doesNotMatch(warningLine(resolvedHistory), /Active warning signs:/i)
+})
+
 test('interprets a direct answer to a safety question in conversation context', () => {
   const history = [
     { role: 'user', message_content: 'I twisted my ankle yesterday.' },
@@ -1146,12 +1532,14 @@ test('answered clinical topics are checked before accepting new questions from e
         { role: 'user', message_content: 'Yes, I can walk normally.' },
       ]
       let generatedMessage
+      let generatedHistory
       const provider = {
         name: providerName,
         supportsRag: false,
         getModelName: () => 'test-model',
-        async generateResponse(message) {
+        async generateResponse(message, conversationHistory) {
           generatedMessage = message
+          generatedHistory = conversationHistory
           return 'Can you put weight on your leg?'
         },
       }
@@ -1169,7 +1557,25 @@ test('answered clinical topics are checked before accepting new questions from e
         response,
       )
 
-      assert.match(generatedMessage, /Questions already asked:/i)
+      if (providerName === 'ollama') {
+        assert.doesNotMatch(generatedMessage, /Questions already asked:/i)
+        assert.ok(
+          generatedHistory.some(
+            ({ role, message_content }) =>
+              role === 'assistant' &&
+              message_content === 'Can you walk normally?',
+          ),
+        )
+        assert.ok(
+          generatedHistory.some(
+            ({ role, message_content }) =>
+              role === 'user' &&
+              message_content === 'Yes, I can walk normally.',
+          ),
+        )
+      } else {
+        assert.match(generatedMessage, /Questions already asked:/i)
+      }
       assert.match(response.body.reply, /when did this start/i)
       assert.doesNotMatch(response.body.reply, /put weight/i)
     })
@@ -1264,9 +1670,18 @@ test('sufficient interview state produces an assessment rather than another foll
 
       assert.match(response.body.reply, /Preliminary assessment/i)
       assert.doesNotMatch(response.body.reply, /reach behind|\?/)
-      assert.match(generatedMessage, /Application assessment guard/i)
-      assert.match(generatedMessage, /latest corrections/i)
-      assert.match(generatedMessage, /do not force a diagnosis/i)
+      if (providerName === 'ollama') {
+        assert.match(generatedMessage, /^\[Assessment due:/m)
+        assert.match(
+          generatedMessage,
+          /preserve uncertainty, confirmed negatives, and unknowns/,
+        )
+        assert.match(generatedMessage, /urgent guidance/)
+      } else {
+        assert.match(generatedMessage, /Application assessment guard/i)
+        assert.match(generatedMessage, /latest corrections/i)
+        assert.match(generatedMessage, /do not force a diagnosis/i)
+      }
     })
   }
 })

@@ -18,6 +18,7 @@ import {
   buildClinicalInterviewState,
   enforceClinicalFollowUpPolicy,
   formatClinicalInterviewContext,
+  formatOllamaClinicalInterviewContext,
   getEpisodeTransitionClarification,
   getForcedClinicalAssessment,
   getUrgentClinicalAssessment,
@@ -1094,21 +1095,33 @@ export function createPostChatMessage(options = {}) {
               interviewState.unknownInformation.length > 0 ||
               interviewState.resolvedSymptoms.length > 0 ||
               interviewState.corrections.length > 0)))
+      const currentMessageInGenerationHistory =
+        generationHistory.at(-1)?.role === 'user' &&
+        generationHistory.at(-1)?.message_content?.trim() === promptMessage
+      const historyWithoutCurrentMessage = currentMessageInGenerationHistory
+          ? generationHistory.slice(0, -1)
+          : generationHistory
       const interviewContext =
         needsContinuitySummary
-          ? formatClinicalInterviewContext(interviewState)
+          ? provider.name === 'ollama'
+            ? formatOllamaClinicalInterviewContext(
+                interviewState,
+                promptMessage,
+                historyWithoutCurrentMessage,
+              )
+            : formatClinicalInterviewContext(interviewState)
           : ''
       const forceInstruction = forceClinicalAssessment
-        ? '[Application assessment guard: Stop routine questions now. Use the original complaint, confirmed answers, and latest corrections. If the reported facts support one leading orthopedic or musculoskeletal possibility, name it tentatively and explain exactly which reported facts make it plausible. Do not rank a condition by prevalence alone, including osteoarthritis. Mention no more than two alternatives, only when supported and useful. If the information is insufficient to identify a leading cause, do not force a diagnosis; say so plainly. Separate reported facts, confirmed negatives, and unknowns; do not treat unknowns as negative findings or introduce examination findings. Give relevant next steps and urgent-care guidance.]'
+        ? provider.name === 'ollama'
+          ? '[Assessment due: stop routine questions and provide a cautious, evidence-based assessment now. Use reported facts only, preserve uncertainty, confirmed negatives, and unknowns, include urgent guidance, and do not invent examination findings.]'
+          : '[Application assessment guard: Stop routine questions now. Use the original complaint, confirmed answers, and latest corrections. If the reported facts support one leading orthopedic or musculoskeletal possibility, name it tentatively and explain exactly which reported facts make it plausible. Do not rank a condition by prevalence alone, including osteoarthritis. Mention no more than two alternatives, only when supported and useful. If the information is insufficient to identify a leading cause, do not force a diagnosis; say so plainly. Separate reported facts, confirmed negatives, and unknowns; do not treat unknowns as negative findings or introduce examination findings. Give relevant next steps and urgent-care guidance.]'
         : ''
       const providerMessage = [promptMessage, interviewContext, forceInstruction]
         .filter(Boolean)
         .join('\n\n')
       const providerHistory =
-        interviewContext &&
-        generationHistory.at(-1)?.role === 'user' &&
-        generationHistory.at(-1)?.message_content?.trim() === promptMessage
-          ? generationHistory.slice(0, -1)
+        interviewContext && currentMessageInGenerationHistory
+          ? historyWithoutCurrentMessage
           : generationHistory
       let retrievedReferences = []
       let reply =

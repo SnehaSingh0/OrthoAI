@@ -142,6 +142,37 @@ test('selects OpenAI from LLM_PROVIDER using the registered adapter', () => {
   }
 })
 
+test('does not inject Ollama thread settings into other provider adapters', async () => {
+  for (const providerName of ['gemini', 'openai', 'groq', 'openrouter']) {
+    let receivedOptions
+    const provider = createLLMProvider({
+      providerName,
+      modelName: 'test-model',
+      providers: {
+        [providerName]: {
+          async generateResponse(
+            _message,
+            _history,
+            _references,
+            _attachments,
+            options,
+          ) {
+            receivedOptions = options
+            return 'Synthetic response.'
+          },
+          getModelName: () => 'default-model',
+          supportsRag: true,
+        },
+      },
+    })
+
+    await provider.generateResponse('Synthetic prompt.', [], [], [], {})
+    assert.equal('num_thread' in receivedOptions, false, providerName)
+    assert.equal('numThread' in receivedOptions, false, providerName)
+    assert.equal('think' in receivedOptions, false, providerName)
+  }
+})
+
 test('selects Groq from LLM_PROVIDER using the registered RAG-capable adapter', () => {
   const originalProvider = process.env.LLM_PROVIDER
 
