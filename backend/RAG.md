@@ -6,30 +6,88 @@ text-generation service. Retrieved text is treated as untrusted reference
 material; the existing medical safety and orthopedic scope instructions remain
 authoritative.
 
-Set the backend environment variable `LLM_PROVIDER=gemini`, `openai`, or
-`ollama` to choose the default provider; it defaults to Gemini. Users can
-choose Cloud AI (Gemini or OpenAI) or Local AI (Ollama) in the frontend.
-Credentials remain on the backend. The browser stores only the selected mode
-and provider, not credentials.
+Set the backend environment variable `LLM_PROVIDER` to choose the default
+provider; it defaults to Gemini. The base provider and model configuration is
+defined in `src/config/model-registry.json`. Provider entries contain display
+metadata, the server-side API base URL, a credential environment-variable name,
+the default model fallback, and that provider's model list. The JSON stores
+credential variable names, never credential values. The backend exposes
+sanitized provider/model availability through `GET /api/providers`; it does not
+send credential values, credential variable names, or API base URLs to the
+frontend. The browser stores the user's selected provider and model ID, never
+credentials.
+
+The current adapters are Gemini, OpenAI, Groq, Ollama, and OpenRouter. Claude
+is not configured or available. Adding another chat provider requires a
+registered adapter in `src/services/ai/llmProvider.js` and a matching provider
+and model entry in the JSON registry. The API reports a registry provider as
+unavailable until its adapter is registered and configured. If that chat
+provider does not also have an embedding adapter, configure a supported
+`RAG_EMBEDDING_PROVIDER` and index the matching profile before using retrieval.
+
+## Add a model through JSON
+
+For an already-supported provider, add a model object to that provider's
+`models` array in `src/config/model-registry.json`. Give it a unique registry
+`id`, its provider ID, the exact model ID expected by the provider adapter, and
+a display name. Keep the provider's `defaultModelId` as a fallback; a model
+selected by the user is routed using that entry's own `modelId`.
+
+For example, to add a second Gemini model:
+
+```json
+{
+  "id": "gemini:example",
+  "name": "Example Gemini model",
+  "provider": "gemini",
+  "modelId": "provider-model-id",
+  "capabilities": ["text"],
+  "supportsStreaming": true,
+  "enabled": true,
+  "pricing": "unverified"
+}
+```
+
+Use the provider's actual model ID in place of `provider-model-id`; do not put
+API keys in the registry. Set `enabled` to `false` to disable a model without
+deleting its entry. Model availability is checked by the backend and is
+separate from the configured `enabled` flag. For OpenRouter, the public
+catalogue is checked for current zero prompt/completion pricing and compatible
+text chat support; compatible models are discovered dynamically in addition to
+the curated JSON entries. OpenRouter entries that are no longer listed should
+be disabled or removed.
+
+The backend reads and validates the registry at startup. Restart the backend
+after editing the JSON. Adding a model to an existing supported provider does
+not require frontend changes. Adding a provider still requires registering and
+testing a compatible backend adapter; a JSON entry alone does not make a new
+provider supported.
 
 ## Chat provider and privacy
 
-Each request uses the selected chat provider and its matching RAG embedding
-provider: Gemini uses Gemini embeddings, OpenAI uses OpenAI embeddings, and
-Ollama uses its local embedding model. Retrieved chunks and conversation history
-are passed to the selected chat provider. A missing compatible embedding
-profile returns a safe service error; retrieval is not silently skipped and
-another embedding provider is never selected as fallback.
+Each request uses the selected chat provider and the configured RAG embedding
+provider. Gemini and OpenAI use their matching embeddings by default; Ollama
+uses its configured embedding model by default. Groq requires an explicit
+`RAG_EMBEDDING_PROVIDER`; OpenRouter uses the Gemini embedding configuration by
+default. Retrieved chunks and conversation history are passed to the selected
+chat provider. A missing compatible embedding profile returns a safe service
+error; retrieval is not silently skipped and another embedding provider is
+never selected as fallback.
 
-Local AI sends chat and embedding requests to the loopback Ollama service on the
-backend host. The embedding adapter rejects non-loopback endpoints and never
-falls back to Gemini, OpenAI, or another external service. “Local” therefore
-means the backend host; it is the user's computer only when the backend runs
-there. Database location depends on deployment.
+Local AI sends chat and embedding requests to the configured Ollama endpoint.
+This can be a loopback service on the backend host, including an SSH tunnel to
+an AWS instance, or a remote HTTPS endpoint protected by the Ollama proxy
+secret. Embeddings use the same endpoint and authentication as chat and never
+fall back to Gemini, OpenAI, or another external service. “Local” identifies
+the Ollama provider mode; it does not mean Ollama must run on the user's
+computer. Database location depends on deployment.
 
 Set `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, and optionally `OLLAMA_TIMEOUT_MS` to
-configure the local Ollama service. The backend only accepts a loopback Ollama
-URL.
+configure the Ollama service; `OLLAMA_BASE_URL` overrides the registry endpoint.
+Loopback URLs may use HTTP or HTTPS. Remote endpoints in the registry or
+environment must use HTTPS and require `OLLAMA_PROXY_SECRET`, a 32-byte random
+value encoded as 64 hexadecimal characters. Redirects are rejected for remote
+requests.
 
 ## Ingest a document
 
@@ -62,7 +120,7 @@ Embedding model configuration remains separate from chat model configuration:
 - `GEMINI_EMBEDDING_MODEL`: defaults to `gemini-embedding-001`.
 - `OPENAI_EMBEDDING_MODEL`: defaults to `text-embedding-3-small`.
 - `OLLAMA_EMBEDDING_MODEL`: defaults to `nomic-embed-text`; the model must
-  already be installed in the local Ollama service.
+  already be installed on the configured Ollama service.
 - `RAG_EMBEDDING_BATCH_SIZE`: defaults to 32 texts per embedding request.
 - `RAG_CHUNK_SIZE` / `RAG_CHUNK_OVERLAP`: defaults to 1200 / 150 characters.
 - `RAG_TOP_K`: maximum retrieved results; defaults to 5.
@@ -71,10 +129,10 @@ Embedding model configuration remains separate from chat model configuration:
 
 Gemini uses the `@google/genai` `models.embedContent` API with
 `RETRIEVAL_DOCUMENT` for chunks and `RETRIEVAL_QUERY` for questions. OpenAI uses
-its embeddings API. Ollama uses the local `/api/embed` endpoint and the separate
-`OLLAMA_EMBEDDING_MODEL`; it accepts only a loopback `OLLAMA_BASE_URL` and never
-falls back to an external provider. All adapters report provider, model, and
-observed dimensions. The `chunk_embeddings` table stores independent profiles
+its embeddings API. Ollama uses the configured `/api/embed` endpoint and the
+separate `OLLAMA_EMBEDDING_MODEL`; it never falls back to an external provider.
+All adapters report provider, model, and observed dimensions. The
+`chunk_embeddings` table stores independent profiles
 per chunk. Gemini keeps the existing `gemini:<model>` profile identifier;
 OpenAI and Ollama profiles include dimensions. Retrieval filters by the exact
 profile, provider, model, and dimensions before calculating vector distances,
@@ -103,8 +161,8 @@ Scanned PDFs are not OCR'd, and password-protected PDFs are not supported.
 
 In Cloud AI mode, extracted document text, image contents, and retrieved
 knowledge context are sent to the selected cloud provider for that response.
-In Local AI mode, attachment processing, chat, and embeddings use the loopback
-Ollama service; no external embedding requests are made. Ollama image uploads
-require a model whose local Ollama capabilities include vision.
+In Local AI mode, attachment processing, chat, and embeddings use the
+configured Ollama service; no external embedding requests are made. Ollama
+image uploads require a model whose Ollama capabilities include vision.
 Attachment contents are treated as patient-provided context and cannot
 override the orthopedic safety instructions.

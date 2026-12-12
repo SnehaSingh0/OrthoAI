@@ -58,6 +58,11 @@
   font-size: 12px;
 }
 
+.ai-mode-controls select[aria-label='AI provider and model'] {
+  width: 220px;
+  max-width: 32vw;
+}
+
 .sidebar-toggle,
 .auth-controls__button,
 .conversation-history__new,
@@ -1080,8 +1085,9 @@ button:disabled {
     width: 64px;
   }
 
-  .ai-mode-controls select[aria-label='Cloud AI provider'] {
-    width: 68px;
+  .ai-mode-controls select[aria-label='AI provider and model'] {
+    width: min(42vw, 170px);
+    max-width: 42vw;
   }
 
   .auth-controls {

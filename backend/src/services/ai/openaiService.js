@@ -2,6 +2,7 @@ import OpenAI from 'openai'
 import { AIProviderError } from './aiProviderError.js'
 import {
   getConfiguredModelId,
+  getProviderConfig,
   getRegistryCredential,
 } from './modelRegistry.js'
 import {
@@ -72,8 +73,14 @@ function toOpenAIMessages(
 }
 
 export function createOpenAIService({
-  createClient = (apiKey, timeout, maxRetries) =>
-    new OpenAI({ apiKey, timeout, maxRetries }),
+  createClient = (apiKey, timeout, maxRetries, baseURL) =>
+    new OpenAI({
+      apiKey,
+      baseURL,
+      timeout,
+      maxRetries,
+    }),
+  baseURL = getProviderConfig('openai').baseUrl,
   getApiKey = () => getRegistryCredential('openai'),
   getModelName = getConfiguredOpenAIModel,
   timeoutMs = DEFAULT_OPENAI_TIMEOUT_MS,
@@ -114,7 +121,12 @@ export function createOpenAIService({
     }
 
     try {
-      const client = createClient(apiKey.trim(), timeoutMs, OPENAI_MAX_RETRIES)
+      const client = createClient(
+        apiKey.trim(),
+        timeoutMs,
+        OPENAI_MAX_RETRIES,
+        baseURL,
+      )
       const response = await client.chat.completions.create({
         model: model.trim(),
         [maxOutputTokenParameter]: MAX_OUTPUT_TOKENS,
@@ -183,7 +195,12 @@ export function createOpenAIService({
     }
 
     try {
-      const client = createClient(apiKey.trim(), timeoutMs, OPENAI_MAX_RETRIES)
+      const client = createClient(
+        apiKey.trim(),
+        timeoutMs,
+        OPENAI_MAX_RETRIES,
+        baseURL,
+      )
       const stream = await client.chat.completions.create(
         {
           model: model.trim(),

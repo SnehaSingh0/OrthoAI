@@ -2,7 +2,10 @@ import { isGeminiConfigured } from '../services/ai/geminiService.js'
 import { isGroqConfigured } from '../services/ai/groqService.js'
 import { checkOllamaAvailability } from '../services/ai/ollamaService.js'
 import { isOpenAIConfigured } from '../services/ai/openaiService.js'
-import { llmProvider } from '../services/ai/llmProvider.js'
+import {
+  getProviderAdapterReadiness,
+  llmProvider,
+} from '../services/ai/llmProvider.js'
 import knowledgeRepository from '../repositories/knowledgeRepository.js'
 import {
   createEmbeddingService,
@@ -17,6 +20,7 @@ import {
 import { getConfiguredOllamaEmbeddingModel } from '../services/rag/ollamaEmbeddingProvider.js'
 import { getPublicModelCatalog } from '../services/ai/publicModelCatalog.js'
 import { isOpenRouterConfigured } from '../services/ai/openRouterService.js'
+import { modelRegistry } from '../services/ai/modelRegistry.js'
 
 const OLLAMA_UNAVAILABLE_REASONS = new Set([
   'configuration_invalid',
@@ -67,6 +71,8 @@ function safeOllamaStatus(status) {
 
 export function createProviderController({
   configuredProvider = llmProvider.name,
+  registry = modelRegistry,
+  checkProviderAdapter = getProviderAdapterReadiness,
   isGeminiReady = isGeminiConfigured,
   isOpenAIReady = isOpenAIConfigured,
   isGroqReady = isGroqConfigured,
@@ -408,21 +414,50 @@ export function createProviderController({
             : 'service_unavailable',
         },
         openrouter: {
-          available:
-            openrouterConfigured && openrouterEmbeddingProfileAvailable,
+          available: openrouterConfigured,
           reason: !openrouterConfigured
             ? 'not_configured'
-            : openrouterEmbeddingReason,
+            : null,
           status:
-            openrouterConfigured && openrouterEmbeddingProfileAvailable
+            openrouterConfigured
               ? 'configured'
-              : !openrouterConfigured
-                ? 'not_configured'
-                : 'temporarily_unavailable',
+              : 'not_configured',
           embeddingProfileAvailable: openrouterEmbeddingProfileAvailable,
           embeddingProvider: openrouterEmbeddingProviderName,
         },
       }
+      for (const [providerName, providerConfig] of Object.entries(
+        registry.providers,
+      )) {
+        if (Object.prototype.hasOwnProperty.call(providers, providerName)) {
+          continue
+        }
+
+        let available = false
+        let reason = 'not_configured'
+        if (providerConfig.enabled) {
+          try {
+            const adapterReady = checkProviderAdapter(providerName)
+            available = adapterReady === true
+            reason = available
+              ? null
+              : adapterReady === null
+                ? 'configuration_invalid'
+                : 'not_configured'
+          } catch {
+            console.error('Provider readiness check failed.', {
+              provider: providerName,
+            })
+            reason = 'service_unavailable'
+          }
+        }
+        providers[providerName] = {
+          available,
+          reason,
+          status: available ? 'configured' : 'not_configured',
+        }
+      }
+
       const models = await getModelCatalog({
         providerStatuses: {
           ...providers,
@@ -436,10 +471,42 @@ export function createProviderController({
         },
       })
 
+      const publicProviders = Object.fromEntries(
+        Object.entries(registry.providers).map(
+          ([providerName, providerConfig]) => {
+            const status = providers[providerName] ?? {
+              available: false,
+              reason: 'not_configured',
+              status: 'not_configured',
+            }
+            return [
+              providerName,
+              {
+                ...status,
+                ...(providerConfig.displayName
+                  ? { displayName: providerConfig.displayName }
+                  : {}),
+                ...(providerConfig.hosting
+                  ? { hosting: providerConfig.hosting }
+                  : {}),
+                enabled: providerConfig.enabled === true,
+                ...(providerConfig.enabled === false
+                  ? {
+                      available: false,
+                      reason: 'disabled',
+                      status: 'not_configured',
+                    }
+                  : {}),
+              },
+            ]
+          },
+        ),
+      )
+
       return response.status(200).json({
         configuredProvider,
         supportsRequestSelection: true,
-        providers,
+        providers: publicProviders,
         ragEmbedding,
         models,
       })

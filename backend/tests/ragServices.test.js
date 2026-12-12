@@ -571,6 +571,35 @@ test('Ollama embedding adapter uses the loopback service for documents and queri
   assert.equal(provider.getModelIdentifier(), 'ollama:local-embedding-model:2d')
 })
 
+test('Ollama RAG embeddings use the secure remote endpoint configured for AWS', async () => {
+  const awsEndpoint = 'https://ollama.example.amazonaws.com'
+  const proxySecret = 'a'.repeat(64)
+  let request
+  const provider = createOllamaEmbeddingProvider({
+    getBaseUrl: () => awsEndpoint,
+    getProxySecret: () => proxySecret,
+    getModelName: () => 'nomic-embed-text',
+    async fetchImpl(url, options) {
+      request = { url, options }
+      return {
+        ok: true,
+        async json() {
+          return { embeddings: [[0.1, 0.2]] }
+        },
+      }
+    },
+  })
+
+  assert.deepEqual(await provider.embedQuery('synthetic query'), [0.1, 0.2])
+  assert.equal(request.url, `${awsEndpoint}/api/embed`)
+  assert.equal(request.options.headers.authorization, `Bearer ${proxySecret}`)
+  assert.equal(request.options.redirect, 'error')
+  assert.deepEqual(JSON.parse(request.options.body), {
+    model: 'nomic-embed-text',
+    input: ['synthetic query'],
+  })
+})
+
 test('Ollama embedding adapter rejects remote URLs without making a request', async () => {
   let fetchCalled = false
   const provider = createOllamaEmbeddingProvider({

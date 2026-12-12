@@ -2,6 +2,7 @@ import { AIProviderError } from './aiProviderError.js'
 import {
   generateGeminiResponse,
   getConfiguredGeminiModel,
+  isGeminiConfigured,
 } from './geminiService.js'
 import {
   generateOllamaResponse,
@@ -11,15 +12,18 @@ import {
 import {
   generateOpenAIResponse,
   getConfiguredOpenAIModel,
+  isOpenAIConfigured,
 } from './openaiService.js'
 import {
   generateGroqResponse,
   getConfiguredGroqModel,
+  isGroqConfigured,
   validateGroqAttachments,
 } from './groqService.js'
 import {
   generateOpenRouterResponse,
   getConfiguredOpenRouterModel,
+  isOpenRouterConfigured,
 } from './openRouterService.js'
 
 const DEFAULT_PROVIDERS = {
@@ -27,6 +31,7 @@ const DEFAULT_PROVIDERS = {
     generateResponse: generateGeminiResponse,
     streamResponse: generateGeminiResponse.streamResponse,
     getModelName: getConfiguredGeminiModel,
+    isConfigured: isGeminiConfigured,
     supportsRag: true,
   },
   ollama: {
@@ -40,6 +45,7 @@ const DEFAULT_PROVIDERS = {
     generateResponse: generateOpenAIResponse,
     streamResponse: generateOpenAIResponse.streamResponse,
     getModelName: getConfiguredOpenAIModel,
+    isConfigured: isOpenAIConfigured,
     supportsRag: true,
   },
   groq: {
@@ -47,12 +53,14 @@ const DEFAULT_PROVIDERS = {
     streamResponse: generateGroqResponse.streamResponse,
     validateAttachments: validateGroqAttachments,
     getModelName: getConfiguredGroqModel,
+    isConfigured: isGroqConfigured,
     supportsRag: true,
   },
   openrouter: {
     generateResponse: generateOpenRouterResponse,
     streamResponse: generateOpenRouterResponse.streamResponse,
     getModelName: getConfiguredOpenRouterModel,
+    isConfigured: isOpenRouterConfigured,
     supportsRag: true,
   },
 }
@@ -60,6 +68,14 @@ const DEFAULT_PROVIDERS = {
 export const SUPPORTED_PROVIDER_NAMES = Object.freeze(
   Object.keys(DEFAULT_PROVIDERS),
 )
+
+export function getProviderAdapterReadiness(providerName) {
+  const isConfigured = DEFAULT_PROVIDERS[providerName]?.isConfigured
+  if (typeof isConfigured !== 'function') {
+    return null
+  }
+  return isConfigured() === true
+}
 
 export function createLLMProvider({
   providerName = process.env.LLM_PROVIDER?.trim() || 'gemini',

@@ -4,6 +4,13 @@ import test from 'node:test'
 import {
   createPostChatMessage,
 } from '../src/controllers/chatController.js'
+import { createLLMProvider } from '../src/services/ai/llmProvider.js'
+import {
+  getConfiguredModelId,
+  modelRegistry,
+  validateModelRegistry,
+} from '../src/services/ai/modelRegistry.js'
+import { resolveSelectableModel } from '../src/services/ai/openRouterModelDiscovery.js'
 import { GeminiServiceError } from '../src/services/ai/geminiService.js'
 import { GroqServiceError } from '../src/services/ai/groqService.js'
 import { OpenAIServiceError } from '../src/services/ai/openaiService.js'
@@ -528,6 +535,204 @@ test('routes a selected OpenRouter model through its adapter and existing RAG em
 
   assert.equal(response.statusCode, 200)
   assert.deepEqual(calls, ['retrieve', 'generate'])
+})
+
+test('routes a future registered adapter from model metadata without provider-specific chat changes', async () => {
+  const modelSelection = {
+    id: 'anthropic:test-only-model',
+    name: 'Test-only model',
+    provider: 'anthropic',
+    modelId: 'test-only-model',
+    hosting: 'hosted',
+    capabilities: ['text'],
+    supportsStreaming: true,
+    enabled: true,
+  }
+  let savedMessage
+  const handler = createPostChatMessage({
+    supportedProviderNames: ['gemini', 'anthropic'],
+    resolveModelSelection: async (modelId) =>
+      modelId === modelSelection.id ? modelSelection : null,
+    createProvider(providerName, modelName, capabilities) {
+      assert.equal(providerName, 'anthropic')
+      assert.equal(modelName, modelSelection.modelId)
+      assert.deepEqual(capabilities, ['text'])
+      return {
+        name: providerName,
+        supportsRag: false,
+        getModelName: () => modelName,
+        async generateResponse() {
+          return 'A cautious response from the registered adapter.'
+        },
+      }
+    },
+    repository: {
+      async prepareGuestMessage() {
+        return conversationId
+      },
+      async saveAssistantMessage(input) {
+        savedMessage = input
+      },
+    },
+    onTiming() {},
+  })
+  const response = createResponse()
+
+  await handler(
+    {
+      body: {
+        message: 'What can cause knee pain?',
+        guestSessionId,
+        aiMode: 'cloud',
+        aiProvider: 'anthropic',
+        aiModelId: modelSelection.id,
+      },
+    },
+    response,
+  )
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.body.reply, 'A cautious response from the registered adapter.')
+  assert.equal(savedMessage.provider, 'anthropic')
+  assert.equal(savedMessage.modelName, modelSelection.modelId)
+})
+
+test('routes the second static model for a provider using that entry exact modelId', async () => {
+  const registry = validateModelRegistry({
+    version: modelRegistry.version,
+    providers: {
+      ...modelRegistry.providers,
+      gemini: {
+        ...modelRegistry.providers.gemini,
+        defaultModelId: 'provider-default-model',
+        modelEnv: 'GEMINI_MODEL',
+        models: [
+          {
+            id: 'gemini:first',
+            name: 'First Gemini model',
+            provider: 'gemini',
+            modelId: 'gemini-first-model',
+            capabilities: ['text'],
+            supportsStreaming: true,
+            enabled: true,
+            pricing: 'unverified',
+          },
+          {
+            id: 'gemini:second',
+            name: 'Second Gemini model',
+            provider: 'gemini',
+            modelId: 'gemini-second-model',
+            capabilities: ['text'],
+            supportsStreaming: true,
+            enabled: true,
+            pricing: 'unverified',
+          },
+        ],
+      },
+    },
+  })
+  const adapterModelNames = []
+  let savedMessage
+  const handler = createPostChatMessage({
+    resolveModelSelection: (modelId) =>
+      resolveSelectableModel(modelId, { registry }),
+    createProvider(providerName, modelName, modelCapabilities) {
+      const provider = createLLMProvider({
+        providerName,
+        modelName,
+        modelCapabilities,
+        providers: {
+          gemini: {
+            generateResponse: async () => 'A selected-model response.',
+            getModelName: () => 'provider-default-model',
+            supportsRag: false,
+          },
+        },
+      })
+      adapterModelNames.push(provider.getModelName())
+      return provider
+    },
+    getRetrieverForProvider: () => async () => [],
+    repository: {
+      async prepareGuestMessage() {
+        return conversationId
+      },
+      async saveAssistantMessage(input) {
+        savedMessage = input
+      },
+    },
+    onTiming() {},
+  })
+  const response = createResponse()
+
+  await handler(
+    {
+      body: {
+        message: 'What can cause knee pain?',
+        guestSessionId,
+        aiMode: 'cloud',
+        aiProvider: 'gemini',
+        aiModelId: 'gemini:second',
+      },
+    },
+    response,
+  )
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(adapterModelNames, ['gemini-second-model'])
+  assert.equal(savedMessage.modelName, 'gemini-second-model')
+})
+
+test('uses the provider default model when no model is explicitly selected', async () => {
+  const defaultModelId = getConfiguredModelId('gemini', { GEMINI_MODEL: '' })
+  const adapterModelNames = []
+  let savedMessage
+  const handler = createPostChatMessage({
+    createProvider(providerName, modelName, modelCapabilities) {
+      const provider = createLLMProvider({
+        providerName,
+        modelName,
+        modelCapabilities,
+        providers: {
+          gemini: {
+            generateResponse: async () => 'A default-model response.',
+            getModelName: () =>
+              getConfiguredModelId('gemini', { GEMINI_MODEL: '' }),
+            supportsRag: false,
+          },
+        },
+      })
+      adapterModelNames.push(provider.getModelName())
+      return provider
+    },
+    getRetrieverForProvider: () => async () => [],
+    repository: {
+      async prepareGuestMessage() {
+        return conversationId
+      },
+      async saveAssistantMessage(input) {
+        savedMessage = input
+      },
+    },
+    onTiming() {},
+  })
+  const response = createResponse()
+
+  await handler(
+    {
+      body: {
+        message: 'What can cause knee pain?',
+        guestSessionId,
+        aiMode: 'cloud',
+        aiProvider: 'gemini',
+      },
+    },
+    response,
+  )
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(adapterModelNames, [defaultModelId])
+  assert.equal(savedMessage.modelName, defaultModelId)
 })
 
 test('resolves legacy OpenRouter provider selection through current catalogue verification', async () => {
@@ -2083,7 +2288,7 @@ test('keeps the configured Ollama provider when a request asks for Gemini', asyn
   assert.equal(response.statusCode, 503)
   assert.deepEqual(response.body, {
     error:
-      'Ollama is unavailable. Check that the local service is running and its configured model is installed.',
+      'The configured Ollama endpoint is unavailable. Check its secure connection and confirm the configured model is installed.',
   })
   assert.equal(ollamaCalled, true)
 })
@@ -2946,7 +3151,7 @@ test('keeps a greeting within an active orthopedic interview', async () => {
   })
 })
 
-test('redirects clearly unrelated questions without RAG or provider generation', async () => {
+test('redirects unrelated, financial, programming, and general-knowledge questions without RAG or provider generation', async () => {
   const rag = createRagCallTracker()
   let savedAssistantMessage
   const handler = createPostChatMessage({
@@ -2968,21 +3173,22 @@ test('redirects clearly unrelated questions without RAG or provider generation',
     },
     retrieveRelevantChunks: rag.retrieveRelevantChunks,
   })
-  const response = createResponse()
+  const cases = [
+    'I have a headache.',
+    'What stock should I invest in?',
+    'Write a Python program to sort a list.',
+    'What is photosynthesis?',
+  ]
 
-  await handler(
-    {
-      body: {
-        message: 'What is the capital of France?',
-        guestSessionId,
-      },
-    },
-    response,
-  )
+  for (const message of cases) {
+    const response = createResponse()
+    await handler({ body: { message, guestSessionId } }, response)
 
-  assert.equal(response.statusCode, 200)
-  assert.match(response.body.reply, /orthopedic/i)
-  assert.deepEqual(response.body.sources, [])
+    assert.equal(response.statusCode, 200, message)
+    assert.match(response.body.reply, /orthopedic/i, message)
+    assert.deepEqual(response.body.sources, [], message)
+  }
+
   assert.deepEqual(rag.calls, { embedding: 0, vectorSearch: 0 })
   assert.deepEqual(savedAssistantMessage.sources, [])
 })

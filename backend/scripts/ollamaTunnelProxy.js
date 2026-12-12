@@ -16,6 +16,7 @@ const ROUTES = new Map([
   ['/api/tags', new Set(['GET'])],
   ['/api/chat', new Set(['POST'])],
   ['/api/show', new Set(['POST'])],
+  ['/api/embed', new Set(['POST'])],
 ])
 
 function getSecretBuffer(secret) {

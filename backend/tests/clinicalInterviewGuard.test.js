@@ -294,6 +294,26 @@ test('a late correction remains the current fact and appears in continuity conte
   assert.match(context, /left knee, not my right knee/i)
 })
 
+test('a corrected injury date is the latest time-course detail', () => {
+  const correction =
+    'Correction: the injury happened Friday, not Wednesday.'
+  const state = buildClinicalInterviewState([
+    { role: 'user', message_content: 'I injured my right knee on Monday.' },
+    { role: 'assistant', message_content: 'When did the injury happen?' },
+    { role: 'user', message_content: 'It happened Wednesday.' },
+    { role: 'assistant', message_content: 'When did the injury happen?' },
+    { role: 'user', message_content: correction },
+  ])
+  const context = formatClinicalInterviewContext(state)
+
+  assert.equal(state.latestAnswersByTopic.time_course.answer, correction)
+  assert.equal(
+    state.corrections.at(-1).detail,
+    correction,
+  )
+  assert.match(context, /Friday, not Wednesday/i)
+})
+
 test('an uncertain reply does not erase a confirmed denial, and a later denial resolves unknown', () => {
   const previouslyDenied = buildClinicalInterviewState([
     { role: 'user', message_content: 'My ankle is swollen.' },

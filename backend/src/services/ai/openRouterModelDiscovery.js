@@ -157,12 +157,15 @@ export const openRouterModelDiscovery = createOpenRouterModelDiscovery()
 
 export async function resolveSelectableModel(
   modelId,
-  { getInstalledOllamaModelNames = discoverInstalledOllamaModels } = {},
+  {
+    getInstalledOllamaModelNames = discoverInstalledOllamaModels,
+    registry = modelRegistry,
+  } = {},
 ) {
   if (
     typeof modelId === 'string' &&
     modelId.startsWith('ollama:') &&
-    modelRegistry.providers.ollama.enabled
+    registry.providers.ollama.enabled
   ) {
     const installedModelName = modelId.slice('ollama:'.length)
     if (!MODEL_ID_PATTERN.test(installedModelName)) {
@@ -195,33 +198,29 @@ export async function resolveSelectableModel(
     }
   }
 
-  const configuredModel = modelRegistry.models.find(
+  const configuredModel = registry.models.find(
     (model) => model.id === modelId,
   )
   if (
     configuredModel &&
     (!configuredModel.enabled ||
-      !modelRegistry.providers[configuredModel.provider]?.enabled)
+      !registry.providers[configuredModel.provider]?.enabled)
   ) {
     return null
   }
   const staticModel = configuredModel?.enabled ? configuredModel : null
   if (staticModel && staticModel.provider !== 'openrouter') {
+    const providerConfig = registry.providers[staticModel.provider]
     return {
       ...staticModel,
-      modelId:
-        modelRegistry.providers[staticModel.provider].modelEnv
-          ? process.env[
-              modelRegistry.providers[staticModel.provider].modelEnv
-            ]?.trim() || staticModel.modelId
-          : staticModel.modelId,
-      hosting: modelRegistry.providers[staticModel.provider].hosting,
+      modelId: staticModel.modelId,
+      hosting: providerConfig.hosting,
     }
   }
 
   if (
     (staticModel && staticModel.provider !== 'openrouter') ||
-    !modelRegistry.providers.openrouter.enabled ||
+    !registry.providers.openrouter.enabled ||
     typeof modelId !== 'string' ||
     !modelId.startsWith('openrouter:')
   ) {

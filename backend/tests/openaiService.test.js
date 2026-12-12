@@ -6,6 +6,7 @@ import {
   isOpenAIConfigured,
   OpenAIServiceError,
 } from '../src/services/ai/openaiService.js'
+import { getProviderConfig } from '../src/services/ai/modelRegistry.js'
 import { ORTHOPEDIC_SYSTEM_INSTRUCTION } from '../src/services/ai/systemInstruction.js'
 import { MAX_OUTPUT_TOKENS } from '../src/services/ai/generationLimits.js'
 
@@ -20,9 +21,10 @@ function createService({ responseText = '  Please describe the pain.  ' } = {}) 
   const service = createOpenAIService({
     getApiKey: () => 'test-openai-key',
     getModelName: () => 'test-openai-model',
-    createClient(apiKey, timeout) {
+    createClient(apiKey, timeout, _maxRetries, baseURL) {
       assert.equal(apiKey, 'test-openai-key')
       assert.equal(timeout, 120000)
+      assert.equal(baseURL, getProviderConfig('openai').baseUrl)
       return {
         chat: {
           completions: {

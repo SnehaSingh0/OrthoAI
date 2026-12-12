@@ -227,3 +227,118 @@ test('sanitizes backend catalogue models and strips credentials and endpoint det
   assert.equal(JSON.stringify(result).includes('private.example'), false)
   assert.equal(JSON.stringify(result).includes('OPENROUTER_API_KEY'), false)
 })
+
+test('accepts provider IDs returned by the backend and excludes unregistered models and secrets', async () => {
+  const api = createProviderApi({
+    baseUrl: 'http://localhost:5000',
+    async fetchRequest() {
+      return {
+        ok: true,
+        async json() {
+          return {
+            configuredProvider: 'anthropic',
+            supportsRequestSelection: true,
+            providers: {
+              anthropic: {
+                available: false,
+                reason: 'not_configured',
+                status: 'not_configured',
+                credentialEnv: 'ANTHROPIC_API_KEY',
+                apiKey: 'must-not-be-exposed',
+              },
+            },
+            models: [
+              {
+                id: 'anthropic:test-model',
+                name: 'Test-only model',
+                provider: 'anthropic',
+                modelId: 'test-only-model',
+                hosting: 'hosted',
+                capabilities: ['text'],
+                supportsStreaming: true,
+                enabled: true,
+                available: false,
+                reason: 'not_configured',
+                pricing: { status: 'unverified' },
+              },
+              {
+                id: 'unknown:test-model',
+                name: 'Unregistered model',
+                provider: 'unknown',
+                modelId: 'test-only-model',
+                hosting: 'hosted',
+                capabilities: ['text'],
+                supportsStreaming: true,
+                enabled: true,
+                available: true,
+                reason: null,
+                pricing: { status: 'unverified' },
+              },
+            ],
+          }
+        },
+      }
+    },
+  })
+
+  const result = await api.fetchProviderAvailability()
+
+  assert.deepEqual(result.providers, {
+    anthropic: {
+      available: false,
+      reason: 'not_configured',
+      status: 'not_configured',
+    },
+  })
+  assert.deepEqual(
+    result.models.map(({ provider, available }) => ({ provider, available })),
+    [{ provider: 'anthropic', available: false }],
+  )
+  assert.equal(JSON.stringify(result).includes('must-not-be-exposed'), false)
+})
+
+test('exposes safe provider catalogue labels without leaking endpoints or credential references', async () => {
+  const api = createProviderApi({
+    baseUrl: 'http://localhost:5000',
+    async fetchRequest() {
+      return {
+        ok: true,
+        async json() {
+          return {
+            configuredProvider: 'anthropic',
+            supportsRequestSelection: true,
+            providers: {
+              anthropic: {
+                available: false,
+                reason: 'not_configured',
+                status: 'not_configured',
+                displayName: 'Anthropic Claude',
+                hosting: 'hosted',
+                enabled: true,
+                credentialEnv: 'ANTHROPIC_API_KEY',
+                baseUrl: 'https://api.anthropic.com/v1',
+                apiKey: 'must-not-be-exposed',
+              },
+            },
+            models: [],
+          }
+        },
+      }
+    },
+  })
+
+  const result = await api.fetchProviderAvailability()
+
+  assert.deepEqual(result.providers.anthropic, {
+    available: false,
+    reason: 'not_configured',
+    status: 'not_configured',
+    displayName: 'Anthropic Claude',
+    hosting: 'hosted',
+    enabled: true,
+  })
+  assert.equal(JSON.stringify(result).includes('ANTHROPIC_API_KEY'), false)
+  assert.equal(JSON.stringify(result).includes('api.anthropic.com'), false)
+  assert.equal(JSON.stringify(result).includes('must-not-be-exposed'), false)
+  assert.equal(JSON.stringify(result).includes('ANTHROPIC_API_KEY'), false)
+})

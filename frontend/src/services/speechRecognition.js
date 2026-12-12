@@ -93,6 +93,7 @@ function getStartErrorMessage(error) {
 const LANGUAGE = 'en-US'
 const RESTART_DELAY_MS = 300
 const MAX_RESTART_DELAY_MS = 5000
+const MAX_RESTART_ATTEMPTS = 5
 
 export function createSpeechRecognitionController({
   scope = globalThis,
@@ -159,6 +160,12 @@ export function createSpeechRecognitionController({
 
   function scheduleRestart() {
     if (!active || stopRequested || restartTimer !== undefined) {
+      return
+    }
+    if (restartAttempts >= MAX_RESTART_ATTEMPTS) {
+      finishWithError(
+        'Speech recognition disconnected repeatedly. Your recognized text is saved; restart recording or type your message.',
+      )
       return
     }
     restartAttempts += 1

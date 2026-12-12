@@ -155,6 +155,50 @@ test('rejects unapproved paths, query strings, and methods without forwarding', 
   }
 })
 
+test('forwards authenticated Ollama embedding requests for remote RAG', async () => {
+  const fixture = await createFixture({
+    upstreamHandler(request, response) {
+      const chunks = []
+      request.on('data', (chunk) => chunks.push(chunk))
+      request.on('end', () => {
+        response.writeHead(200, {
+          'content-type': 'application/json',
+        })
+        response.end(
+          JSON.stringify({
+            path: request.url,
+            method: request.method,
+            body: Buffer.concat(chunks).toString(),
+          }),
+        )
+      })
+    },
+  })
+
+  try {
+    const body = JSON.stringify({
+      model: 'nomic-embed-text',
+      input: ['synthetic query'],
+    })
+    const response = await sendRequest(fixture.proxyPort, {
+      method: 'POST',
+      path: '/api/embed',
+      authorization: `Bearer ${secret}`,
+      headers: { 'content-type': 'application/json' },
+      body,
+    })
+
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(JSON.parse(response.body), {
+      path: '/api/embed',
+      method: 'POST',
+      body,
+    })
+  } finally {
+    await fixture.close()
+  }
+})
+
 test('enforces the request body limit before forwarding an oversized body', async () => {
   let upstreamRequests = 0
   const fixture = await createFixture({

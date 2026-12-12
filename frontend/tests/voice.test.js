@@ -441,6 +441,51 @@ test('keeps recovering through repeated unexpected recognition ends', async () =
   controller.destroy()
 })
 
+test('stops reconnecting after repeated failures and keeps the transcript', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+
+  const { instances, scope } = createRecognitionScope()
+  const transcripts = []
+  let errorMessage = ''
+  let state = ''
+  const controller = createSpeechRecognitionController({
+    scope,
+    onTranscript(transcript) {
+      transcripts.push(transcript)
+    },
+    onError(message) {
+      errorMessage = message
+    },
+    onStateChange(value) {
+      state = value
+    },
+  })
+
+  controller.start()
+  instances[0].onresult({
+    resultIndex: 0,
+    results: [{ 0: { transcript: 'My knee still hurts' }, isFinal: false }],
+  })
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const recognition = instances.at(-1)
+    recognition.onerror({ error: 'network' })
+    recognition.onend()
+    t.mock.timers.tick(Math.min(300 * 2 ** attempt, 5000))
+  }
+
+  assert.equal(instances.length, 6)
+  instances[5].onerror({ error: 'network' })
+  instances[5].onend()
+  t.mock.timers.tick(10000)
+
+  assert.equal(instances.length, 6)
+  assert.deepEqual(transcripts, ['My knee still hurts'])
+  assert.match(errorMessage, /disconnected repeatedly/i)
+  assert.equal(state, 'idle')
+  controller.destroy()
+})
+
 test('cancels recognition without accepting a later transcript', () => {
   const { instances, scope } = createRecognitionScope()
   let transcript = ''

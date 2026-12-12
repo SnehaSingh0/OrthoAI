@@ -2,9 +2,11 @@ import {
   createEmbeddingProvider,
   EmbeddingServiceError,
 } from './embeddingProvider.js'
+import { getProviderConfig } from '../ai/modelRegistry.js'
+import { createOllamaRequest } from '../ai/ollamaConnection.js'
 
 export const DEFAULT_OLLAMA_EMBEDDING_MODEL = 'nomic-embed-text'
-const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434'
+const DEFAULT_OLLAMA_BASE_URL = getProviderConfig('ollama').baseUrl
 const DEFAULT_OLLAMA_TIMEOUT_MS = 120000
 
 export function getConfiguredOllamaEmbeddingModel() {
@@ -12,36 +14,6 @@ export function getConfiguredOllamaEmbeddingModel() {
     process.env.OLLAMA_EMBEDDING_MODEL?.trim() ||
     DEFAULT_OLLAMA_EMBEDDING_MODEL
   )
-}
-
-function getLocalOllamaEndpoint(baseUrl) {
-  let url
-  try {
-    url = new URL(baseUrl)
-  } catch (error) {
-    throw new EmbeddingServiceError(
-      'Ollama embedding configuration is invalid.',
-      'OLLAMA_EMBEDDING_CONFIGURATION_INVALID',
-      { cause: error },
-    )
-  }
-
-  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  if (
-    !['http:', 'https:'].includes(url.protocol) ||
-    !['localhost', '127.0.0.1', '::1'].includes(hostname) ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash
-  ) {
-    throw new EmbeddingServiceError(
-      'Ollama embeddings must use a loopback service URL.',
-      'OLLAMA_EMBEDDING_CONFIGURATION_INVALID',
-    )
-  }
-
-  return `${url.origin.replace(/\/+$/, '')}/api/embed`
 }
 
 function isMissingModel(status, message) {
@@ -55,6 +27,7 @@ export function createOllamaEmbeddingProvider({
   fetchImpl = globalThis.fetch,
   getBaseUrl = () =>
     process.env.OLLAMA_BASE_URL?.trim() || DEFAULT_OLLAMA_BASE_URL,
+  getProxySecret = () => process.env.OLLAMA_PROXY_SECRET?.trim() || '',
   getModelName = getConfiguredOllamaEmbeddingModel,
   timeoutMs = Number.parseInt(
     process.env.OLLAMA_TIMEOUT_MS || String(DEFAULT_OLLAMA_TIMEOUT_MS),
@@ -81,25 +54,39 @@ export function createOllamaEmbeddingProvider({
       }
       if (typeof fetchImpl !== 'function') {
         throw new EmbeddingServiceError(
-          'The local Ollama embedding service is unavailable.',
+          'The configured Ollama embedding service is unavailable.',
           'OLLAMA_EMBEDDING_UNAVAILABLE',
         )
       }
 
-      const endpoint = getLocalOllamaEndpoint(getBaseUrl())
       const controller = new AbortController()
       const timeout = setTimeout(() => controller.abort(), timeoutMs)
 
       try {
-        const response = await fetchImpl(endpoint, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            model: modelName.trim(),
-            input: texts,
-          }),
-          signal: controller.signal,
-        })
+        let request
+        try {
+          request = createOllamaRequest(
+            getBaseUrl(),
+            '/api/embed',
+            getProxySecret,
+            {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                model: modelName.trim(),
+                input: texts,
+              }),
+              signal: controller.signal,
+            },
+          )
+        } catch (error) {
+          throw new EmbeddingServiceError(
+            'Ollama embedding configuration is invalid.',
+            'OLLAMA_EMBEDDING_CONFIGURATION_INVALID',
+            { cause: error },
+          )
+        }
+        const response = await fetchImpl(request.url, request.options)
 
         let payload
         try {
@@ -117,7 +104,7 @@ export function createOllamaEmbeddingProvider({
             typeof payload?.error === 'string' ? payload.error : ''
           if (isMissingModel(response.status, providerMessage)) {
             throw new EmbeddingServiceError(
-              'The configured Ollama embedding model is not available locally.',
+              'The configured Ollama embedding model is not available on the configured service.',
               'OLLAMA_EMBEDDING_MODEL_NOT_FOUND',
             )
           }
@@ -140,7 +127,7 @@ export function createOllamaEmbeddingProvider({
           )
         }
         throw new EmbeddingServiceError(
-          'The local Ollama embedding service is unavailable.',
+          'The configured Ollama embedding service is unavailable.',
           'OLLAMA_EMBEDDING_UNAVAILABLE',
           { cause: error },
         )

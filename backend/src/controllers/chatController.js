@@ -2,6 +2,7 @@ import { AIProviderError } from '../services/ai/aiProviderError.js'
 import {
   createLLMProvider,
   llmProvider,
+  SUPPORTED_PROVIDER_NAMES,
 } from '../services/ai/llmProvider.js'
 import conversationRepository from '../repositories/conversationRepository.js'
 import {
@@ -357,7 +358,7 @@ function getPublicChatFailure(
         return {
           statusCode: 503,
           message:
-            'OpenRouter is not configured on the backend. Ask the service operator to configure it.',
+            'OpenRouter is not configured on the backend. Set OPENROUTER_API_KEY in the backend environment.',
         }
       }
       if (error.code === 'OPENROUTER_MODEL_NOT_CONFIGURED') {
@@ -548,7 +549,7 @@ function getPublicChatFailure(
         statusCode: 503,
         message:
           provider.name === 'ollama'
-            ? 'Ollama is unavailable. Check that the local service is running and its configured model is installed.'
+            ? 'The configured Ollama endpoint is unavailable. Check its secure connection and confirm the configured model is installed.'
             : [
                   'GEMINI_TIMEOUT_INVALID',
                   'GEMINI_THINKING_LEVEL_INVALID',
@@ -568,7 +569,7 @@ function getPublicChatFailure(
         statusCode: 504,
         message:
           provider.name === 'ollama'
-            ? 'Ollama did not respond in time. Please check the local service and try again.'
+            ? 'The configured Ollama endpoint did not respond in time. Please check its connection and try again.'
             : 'OrthoAI took too long to respond. Please try again.',
       }
     }
@@ -684,9 +685,13 @@ function resolveAISelection(
   defaultProvider,
   providerFactory,
   selectedModel,
+  supportedProviderNames,
 ) {
   const { aiMode, aiProvider } = body
   if (selectedModel) {
+    if (!supportedProviderNames.includes(selectedModel.provider)) {
+      return { error: 'The selected AI model is unavailable or not supported.' }
+    }
     const mode = typeof aiMode === 'string' ? aiMode.trim().toLowerCase() : ''
     const requestedProvider =
       typeof aiProvider === 'string' ? aiProvider.trim().toLowerCase() : ''
@@ -727,14 +732,14 @@ function resolveAISelection(
 
   if (
     mode === 'cloud' &&
-    ['gemini', 'openai', 'groq', 'openrouter'].includes(requestedProvider)
+    requestedProvider !== 'ollama' &&
+    supportedProviderNames.includes(requestedProvider)
   ) {
     return { provider: providerFactory(requestedProvider) }
   }
 
   return {
-    error:
-      'Choose Cloud AI with Gemini, OpenAI or Groq, or choose Local AI with Ollama.',
+    error: 'Choose a configured cloud provider or Local AI with Ollama.',
   }
 }
 
@@ -749,6 +754,8 @@ export function createPostChatMessage(options = {}) {
     options.createProvider ??
     ((providerName, modelName, modelCapabilities) =>
       createLLMProvider({ providerName, modelName, modelCapabilities }))
+  const supportedProviderNames =
+    options.supportedProviderNames ?? SUPPORTED_PROVIDER_NAMES
   const retrievalServiceCache = new Map()
   const getRagEmbeddingProviderName =
     options.getRagEmbeddingProviderName ??
@@ -881,6 +888,7 @@ export function createPostChatMessage(options = {}) {
         modelSelectionId
           ? await resolveModelSelection(modelSelectionId)
           : null,
+        supportedProviderNames,
       )
       if (aiSelection.error) {
         return response.status(400).json({ error: aiSelection.error })
@@ -1124,13 +1132,21 @@ export function createPostChatMessage(options = {}) {
             results = await retrieveRelevantChunks(retrievalQuery)
           } catch (error) {
             if (error instanceof RAGServiceError) {
+              if (
+                provider.name === 'openrouter' &&
+                error.code === 'RAG_EMBEDDING_PROFILE_UNAVAILABLE'
+              ) {
+                results = []
+              } else {
               throw error
+              }
+            } else {
+              throw new RAGServiceError(
+                'Knowledge retrieval could not be completed.',
+                'RAG_RETRIEVAL_FAILED',
+                { cause: error },
+              )
             }
-            throw new RAGServiceError(
-              'Knowledge retrieval could not be completed.',
-              'RAG_RETRIEVAL_FAILED',
-              { cause: error },
-            )
           } finally {
             recordTiming(
               'rag_context_preparation',

@@ -1,7 +1,4 @@
-import {
-  getConfiguredModelId,
-  modelRegistry,
-} from './modelRegistry.js'
+import { modelRegistry } from './modelRegistry.js'
 import { openRouterModelDiscovery } from './openRouterModelDiscovery.js'
 
 const SAFE_UNAVAILABLE_REASONS = new Set([
@@ -21,8 +18,13 @@ function safeReason(reason) {
   return SAFE_UNAVAILABLE_REASONS.has(reason) ? reason : 'service_unavailable'
 }
 
-function toPublicModel(model, providerStatus, options = {}) {
-  const providerConfig = modelRegistry.providers[model.provider]
+function toPublicModel(
+  model,
+  providerStatus,
+  options = {},
+  registry = modelRegistry,
+) {
+  const providerConfig = registry.providers[model.provider]
   const available =
     providerConfig.enabled &&
     model.enabled &&
@@ -68,7 +70,7 @@ function isSameOllamaModel(left, right) {
 
 export async function getPublicModelCatalog({
   providerStatuses = {},
-  environment = process.env,
+  registry = modelRegistry,
   discoverOpenRouterModels = () => openRouterModelDiscovery.discover(),
 } = {}) {
   const publicModels = []
@@ -86,16 +88,11 @@ export async function getPublicModelCatalog({
   )
   const emittedIds = new Set()
 
-  for (const configuredModel of modelRegistry.models) {
+  for (const configuredModel of registry.models) {
     const model =
       configuredModel.provider === 'openrouter'
         ? discoveredById.get(configuredModel.id) ?? configuredModel
-        : {
-            ...configuredModel,
-            modelId:
-              getConfiguredModelId(configuredModel.provider, environment) ??
-              configuredModel.modelId,
-          }
+        : configuredModel
     const isOpenRouter = configuredModel.provider === 'openrouter'
     const catalogVerified =
       !isOpenRouter || discoveredById.has(configuredModel.id)
@@ -129,10 +126,15 @@ export async function getPublicModelCatalog({
     }
 
     publicModels.push(
-      toPublicModel(model, providerStatus, {
-        catalogVerified,
-        catalogReason,
-      }),
+      toPublicModel(
+        model,
+        providerStatus,
+        {
+          catalogVerified,
+          catalogReason,
+        },
+        registry,
+      ),
     )
     emittedIds.add(configuredModel.id)
   }
@@ -178,6 +180,8 @@ export async function getPublicModelCatalog({
               ? null
               : providerStatuses.ollama?.reason,
         },
+        {},
+        registry,
       ),
     )
   }
@@ -187,9 +191,12 @@ export async function getPublicModelCatalog({
       continue
     }
     publicModels.push(
-      toPublicModel(model, providerStatuses.openrouter, {
-        catalogVerified: true,
-      }),
+      toPublicModel(
+        model,
+        providerStatuses.openrouter,
+        { catalogVerified: true },
+        registry,
+      ),
     )
   }
 

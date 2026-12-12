@@ -1,4 +1,4 @@
-import 'dotenv/config'
+import './config/loadEnvironment.js'
 import app from './app.js'
 
 const configuredPort = process.env.PORT?.trim()

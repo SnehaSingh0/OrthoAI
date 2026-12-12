@@ -8,13 +8,7 @@ const PROVIDER_STATUSES = new Set([
   'rate_limited',
   'quota_exceeded',
 ])
-const PROVIDER_IDS = new Set([
-  'gemini',
-  'openai',
-  'groq',
-  'ollama',
-  'openrouter',
-])
+const PROVIDER_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
 const MODEL_UNAVAILABLE_REASONS = new Set([
   'not_configured',
   'configuration_invalid',
@@ -47,6 +41,10 @@ function getProviderReason(reason, available, allowedReasons) {
   return allowedReasons.has(reason) ? reason : 'not_configured'
 }
 
+function isProviderId(value) {
+  return typeof value === 'string' && PROVIDER_ID_PATTERN.test(value)
+}
+
 function getProviderStatus(status, available, reason) {
   if (PROVIDER_STATUSES.has(status)) {
     return status
@@ -57,41 +55,75 @@ function getProviderStatus(status, available, reason) {
   return reason === 'not_configured' ? 'not_configured' : 'temporarily_unavailable'
 }
 
-function getCloudProvider(data, name) {
+function sanitizeProviderStatus(data, name) {
   const provider = data.providers?.[name]
-  const available = provider?.available === true
+  const enabled = provider?.enabled !== false
+  const available = provider?.available === true && enabled
   const allowedReasons = new Set([
     'not_configured',
     'embedding_provider_not_configured',
     'embedding_profile_unavailable',
     'configuration_invalid',
+    'model_not_configured',
+    'model_not_installed',
+    'catalog_unavailable',
+    'model_unavailable',
+    'disabled',
     'service_unavailable',
   ])
-  const reason = getProviderReason(provider?.reason, available, allowedReasons)
-  return {
+  const reason = enabled
+    ? getProviderReason(provider?.reason, available, allowedReasons)
+    : 'disabled'
+  const result = {
     available,
     reason,
     status: getProviderStatus(provider?.status, available, reason),
-    ...(name === 'groq'
-      ? {
-          embeddingProfileAvailable:
-            provider?.embeddingProfileAvailable === true,
-          embeddingReason: allowedReasons.has(provider?.embeddingReason)
-            ? provider.embeddingReason
-            : 'service_unavailable',
-        }
-      : {}),
   }
+  if (
+    typeof provider?.displayName === 'string' &&
+    provider.displayName.trim() &&
+    provider.displayName.length <= 100
+  ) {
+    result.displayName = provider.displayName
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim()
+  }
+  if (['hosted', 'local'].includes(provider?.hosting)) {
+    result.hosting = provider.hosting
+  }
+  if (typeof provider?.enabled === 'boolean') {
+    result.enabled = provider.enabled
+  }
+  for (const field of [
+    'embeddingModelAvailable',
+    'embeddingProfileAvailable',
+  ]) {
+    if (
+      typeof provider?.[field] === 'boolean' ||
+      (name === 'ollama' && field === 'embeddingProfileAvailable')
+    ) {
+      result[field] = provider?.[field] === true
+    }
+  }
+  if ('embeddingReason' in (provider ?? {})) {
+    result.embeddingReason = allowedReasons.has(provider.embeddingReason)
+      ? provider.embeddingReason
+      : 'service_unavailable'
+  }
+  if (isProviderId(provider?.embeddingProvider)) {
+    result.embeddingProvider = provider.embeddingProvider
+  }
+  return result
 }
 
-function sanitizeModel(model) {
+function sanitizeModel(model, providerIds) {
   if (
     typeof model?.id !== 'string' ||
     !/^[A-Za-z0-9~][A-Za-z0-9._:/~+-]{0,299}$/.test(model.id) ||
     typeof model?.name !== 'string' ||
     !model.name.trim() ||
     model.name.length > 160 ||
-    !PROVIDER_IDS.has(model?.provider) ||
+    !providerIds.has(model?.provider) ||
     typeof model?.modelId !== 'string' ||
     !/^[A-Za-z0-9~][A-Za-z0-9._:/~+-]{0,255}$/.test(model.modelId) ||
     !['hosted', 'local'].includes(model?.hosting) ||
@@ -133,7 +165,7 @@ function sanitizeRagEmbeddingStatus(status) {
     return null
   }
 
-  const provider = PROVIDER_IDS.has(status.provider) ? status.provider : null
+  const provider = isProviderId(status.provider) ? status.provider : null
   const model =
     typeof status.model === 'string' &&
     /^[A-Za-z0-9~][A-Za-z0-9._:/~+-]{0,255}$/.test(status.model)
@@ -182,38 +214,28 @@ export function createProviderApi({
       }
 
       const data = await response.json().catch(() => null)
+      const rawProviders =
+        data?.providers &&
+        typeof data.providers === 'object' &&
+        !Array.isArray(data.providers)
+          ? data.providers
+          : {}
+      const providerIds = new Set(
+        Object.keys(rawProviders).filter(isProviderId),
+      )
       if (
-        !PROVIDER_IDS.has(data?.configuredProvider)
+        !isProviderId(data?.configuredProvider) ||
+        !providerIds.has(data.configuredProvider)
       ) {
         throw new Error('Provider configuration could not be checked.')
       }
 
-      const providers = {
-        gemini: getCloudProvider(data, 'gemini'),
-        openai: getCloudProvider(data, 'openai'),
-        groq: getCloudProvider(data, 'groq'),
-        ollama: {
-          available: data.providers?.ollama?.available === true,
-          reason: getProviderReason(
-            data.providers?.ollama?.reason,
-            data.providers?.ollama?.available === true,
-            new Set([
-              'configuration_invalid',
-              'model_not_configured',
-              'model_not_installed',
-              'service_unavailable',
-            ]),
-          ),
-          status: getProviderStatus(
-            data.providers?.ollama?.status,
-            data.providers?.ollama?.available === true,
-            data.providers?.ollama?.reason,
-          ),
-          embeddingProfileAvailable:
-            data.providers?.ollama?.embeddingProfileAvailable === true,
-        },
-        openrouter: getCloudProvider(data, 'openrouter'),
-      }
+      const providers = Object.fromEntries(
+        [...providerIds].map((providerName) => [
+          providerName,
+          sanitizeProviderStatus(data, providerName),
+        ]),
+      )
 
       return {
         configuredProvider: data.configuredProvider,
@@ -221,7 +243,9 @@ export function createProviderApi({
         providers,
         ragEmbedding: sanitizeRagEmbeddingStatus(data.ragEmbedding),
         models: Array.isArray(data.models)
-          ? data.models.map(sanitizeModel).filter(Boolean)
+          ? data.models
+              .map((model) => sanitizeModel(model, providerIds))
+              .filter(Boolean)
           : [],
       }
     },
@@ -230,7 +254,7 @@ export function createProviderApi({
 
 export function sanitizeRuntimeProviderStatus(providerStatus) {
   if (
-    !PROVIDER_IDS.has(providerStatus?.provider) ||
+    !isProviderId(providerStatus?.provider) ||
     !PROVIDER_STATUSES.has(providerStatus?.status)
   ) {
     return null

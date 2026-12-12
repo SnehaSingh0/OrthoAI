@@ -3,19 +3,22 @@ import test from 'node:test'
 import {
   createOpenRouterService,
   getConfiguredOpenRouterModel,
+  isOpenRouterConfigured,
   OpenRouterServiceError,
 } from '../src/services/ai/openRouterService.js'
 import { MAX_OUTPUT_TOKENS } from '../src/services/ai/generationLimits.js'
+import { getProviderConfig } from '../src/services/ai/modelRegistry.js'
 
 test('sends a selected model with zero-price, no-fallback routing', async () => {
   let request
   const service = createOpenRouterService({
     getApiKey: () => 'test-only-fake-key',
     getModelName: () => 'default/model:free',
-    createClient(apiKey, timeout, maxRetries) {
+    createClient(apiKey, timeout, maxRetries, baseURL) {
       assert.equal(apiKey, 'test-only-fake-key')
       assert.equal(timeout, 120000)
       assert.equal(maxRetries, 0)
+      assert.equal(baseURL, getProviderConfig('openrouter').baseUrl)
       return {
         chat: {
           completions: {
@@ -54,6 +57,29 @@ test('sends a selected model with zero-price, no-fallback routing', async () => 
     zdr: true,
     max_price: { prompt: 0, completion: 0 },
   })
+})
+
+test('reads credentials from the configured backend variable and reports missing credentials', async () => {
+  assert.equal(isOpenRouterConfigured({}), false)
+  assert.equal(
+    isOpenRouterConfigured({ OPENROUTER_API_KEY: 'test-only-fake-key' }),
+    true,
+  )
+
+  const service = createOpenRouterService({
+    getApiKey: () => '',
+    createClient() {
+      assert.fail('OpenRouter client must not be constructed without credentials.')
+    },
+  })
+
+  await assert.rejects(
+    service('Synthetic test prompt.'),
+    (error) =>
+      error instanceof OpenRouterServiceError &&
+      error.code === 'OPENROUTER_API_KEY_MISSING' &&
+      !error.message.includes('test-only-fake-key'),
+  )
 })
 
 test('rejects routing overrides that weaken privacy, fallback, or price restrictions', async (t) => {
@@ -96,7 +122,7 @@ test('rejects routing overrides that weaken privacy, fallback, or price restrict
   }
 })
 
-test('preserves OpenRouter error identity without disclosing upstream details', async () => {
+test('preserves OpenRouter error identity without disclosing upstream details', async (t) => {
   const service = createOpenRouterService({
     getApiKey: () => 'test-only-fake-key',
     getModelName: () => 'default/model:free',
@@ -116,7 +142,7 @@ test('preserves OpenRouter error identity without disclosing upstream details', 
     },
   })
 
-  test('reports no privacy-compatible provider safely when OpenRouter has no eligible endpoint', async () => {
+  await t.test('reports no privacy-compatible provider safely when OpenRouter has no eligible endpoint', async () => {
     const service = createOpenRouterService({
       getApiKey: () => 'test-only-fake-key',
       getModelName: () => 'default/model:free',

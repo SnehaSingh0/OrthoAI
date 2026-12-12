@@ -7,6 +7,7 @@ import {
   GeminiServiceError,
   ORTHOPEDIC_SYSTEM_INSTRUCTION,
 } from '../src/services/ai/geminiService.js'
+import { getProviderConfig } from '../src/services/ai/modelRegistry.js'
 import { MAX_OUTPUT_TOKENS } from '../src/services/ai/generationLimits.js'
 
 const history = [
@@ -279,6 +280,7 @@ test('retries one Gemini 503 and respects a short Retry-After header', async () 
   assert.deepEqual(retries, [{ status: 503, attempt: 1, delayMs: 1000 }])
   assert.equal(httpOptions.retryOptions.attempts, 1)
   assert.equal(httpOptions.timeout, 60000)
+  assert.equal(httpOptions.baseUrl, getProviderConfig('gemini').baseUrl)
 })
 
 test('retries 429 only when a short Retry-After is supplied', async () => {
@@ -561,6 +563,25 @@ test('system instructions ask relevant missing details without repeating questio
     /ask for\s+information already provided/i,
   )
   assert.match(ORTHOPEDIC_SYSTEM_INSTRUCTION, /2-4 short\s+sentences/i)
+})
+
+test('system instructions require concise personal assessments without repetitive sections', () => {
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /keep the complete response concise/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /briefly state the preliminary assessment and relevant findings/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /ask no more than[\s\S]*one follow-up question/i,
+  )
+  assert.match(
+    ORTHOPEDIC_SYSTEM_INSTRUCTION,
+    /Do not create separate repetitive disclaimers, duplicate[\s\S]*sections, or a long multi-section report/i,
+  )
 })
 
 test('system instructions keep answers orthopedic and redirect unrelated questions', () => {

@@ -3,13 +3,21 @@ import {
   createEmbeddingProvider,
   EmbeddingServiceError,
 } from './embeddingProvider.js'
+import {
+  getProviderConfig,
+  getRegistryCredential,
+} from '../ai/modelRegistry.js'
 
 export const DEFAULT_GEMINI_EMBEDDING_MODEL = 'gemini-embedding-001'
 export const DEFAULT_GEMINI_EMBEDDING_DIMENSIONS = 3072
 
 export function createGeminiEmbeddingProvider({
-  createClient = (apiKey) => new GoogleGenAI({ apiKey }),
-  getApiKey = () => process.env.GEMINI_API_KEY,
+  createClient = (apiKey) =>
+    new GoogleGenAI({
+      apiKey,
+      httpOptions: { baseUrl: getProviderConfig('gemini').baseUrl },
+    }),
+  getApiKey = () => getRegistryCredential('gemini'),
   modelName = process.env.GEMINI_EMBEDDING_MODEL?.trim() ||
     DEFAULT_GEMINI_EMBEDDING_MODEL,
 } = {}) {

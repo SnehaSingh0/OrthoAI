@@ -21,7 +21,11 @@ import { getOrCreateGuestSessionId } from './services/guestSession.js'
 import { fetchProviderAvailability } from './services/providerApi.js'
 import { getRagReadinessWarning } from './services/ragReadiness.js'
 import {
+  getAISelectionFromCombinedValue,
+  getCombinedSelectionValue,
   getDefaultAISelection,
+  getModelOptionLabel,
+  getProviderModelGroups,
   getSavedAISelection,
   saveAISelection,
 } from './services/aiSelection.js'
@@ -43,7 +47,18 @@ function isMobileViewport() {
   return globalThis.matchMedia?.(MOBILE_LAYOUT_QUERY).matches ?? false
 }
 
-function getProviderUnavailableMessage(provider, reason) {
+function getProviderUnavailableMessage(provider, reason, displayName) {
+  const providerId = typeof provider === 'string' ? provider : 'AI provider'
+  const providerName =
+    displayName ??
+    providerId
+      .split(/[-_]/)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(' ')
+  if (reason === 'disabled') {
+    return `${providerName} is disabled in the backend configuration.`
+  }
+
   if (provider === 'openrouter') {
     if (reason === 'catalog_unavailable') {
       return 'OpenRouter free-model pricing could not be verified. Try again later; no paid model fallback is used.'
@@ -62,6 +77,9 @@ function getProviderUnavailableMessage(provider, reason) {
     }
     if (reason === 'service_unavailable') {
       return 'OpenRouter or the configured retrieval service is temporarily unavailable.'
+    }
+    if (reason === 'not_configured') {
+      return 'OpenRouter is not configured on the backend. Set OPENROUTER_API_KEY in the backend environment; never put its value in the frontend.'
     }
     return 'OpenRouter is not configured on the backend. Ask the service operator to configure it.'
   }
@@ -84,68 +102,49 @@ function getProviderUnavailableMessage(provider, reason) {
 
   if (provider === 'ollama') {
     if (reason === 'model_not_installed') {
-      return 'Ollama is available, but its configured model is not installed. Install that model locally and try again.'
+      return 'Ollama is reachable, but its configured model is not installed on the configured server.'
     }
     if (reason === 'model_not_configured') {
-      return 'Ollama has no chat model configured. Ask the service operator to configure a local model.'
+      return 'Ollama has no chat model configured. Ask the service operator to configure a model.'
     }
     if (reason === 'configuration_invalid') {
-      return 'The local Ollama configuration is invalid. Ask the service operator to check it.'
+      return 'The Ollama endpoint configuration is invalid. Ask the service operator to check it.'
     }
-    return 'Ollama cannot be reached locally. Start the Ollama service and try again; OrthoAI will not switch providers automatically.'
+    return 'The configured Ollama endpoint cannot be reached. Check the backend endpoint and its secure connection; OrthoAI will not switch providers automatically.'
   }
 
-  const providerName = provider === 'openai' ? 'OpenAI' : 'Gemini'
+  if (reason === 'configuration_invalid') {
+    return `The ${providerName} configuration is invalid. Ask the service operator to check it.`
+  }
+  if (reason === 'service_unavailable') {
+    return `${providerName} is temporarily unavailable. OrthoAI will not switch providers automatically.`
+  }
   return `${providerName} is not configured on the backend. Ask the service operator to configure it; OrthoAI will not switch providers automatically.`
 }
 
-function getProviderUnavailableLabel(provider, reason) {
-  if (provider === 'openrouter') {
-    if (reason === 'catalog_unavailable') return 'pricing check unavailable'
-    if (reason === 'model_unavailable') return 'model no longer verified free'
-    if (reason === 'embedding_profile_unavailable') return 'RAG profile not indexed'
-    if (reason === 'embedding_provider_not_configured') {
-      return 'RAG provider not configured'
-    }
-    if (reason === 'configuration_invalid') return 'RAG configuration invalid'
-    if (reason === 'service_unavailable') return 'temporarily unavailable'
-    return 'not configured'
+function getProviderStatusLabel(provider, status = provider?.status) {
+  const providerId =
+    typeof provider === 'string' ? provider : provider?.id
+  const name =
+    (typeof provider === 'object' && provider?.displayName) ||
+    providerId
+      ?.split(/[-_]/)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(' ') ||
+    'AI provider'
+  if (provider?.enabled === false || status === 'disabled') {
+    return `${name} (disabled)`
   }
-  if (provider === 'groq') {
-    if (reason === 'embedding_provider_not_configured') {
-      return 'RAG provider not configured'
-    }
-    if (reason === 'embedding_profile_unavailable') {
-      return 'RAG profile not indexed'
-    }
-    if (reason === 'configuration_invalid') return 'RAG configuration invalid'
-    if (reason === 'service_unavailable') return 'temporarily unavailable'
-    return 'not configured'
+  if (status === 'configured' || status === 'available') {
+    return `${name} (configured)`
   }
-  if (provider === 'ollama') {
-    if (reason === 'model_not_installed') return 'model not installed'
-    if (reason === 'model_not_configured') return 'model not configured'
-    if (reason === 'configuration_invalid') return 'configuration invalid'
-    return 'service unavailable'
-  }
-  return 'not configured'
-}
-
-function getProviderStatusLabel(provider, status) {
-  const names = {
-    gemini: 'Gemini',
-    openai: 'OpenAI',
-    groq: 'Groq',
-    openrouter: 'OpenRouter',
-  }
-  const name = names[provider] ?? provider
-  if (status === 'configured') return `${name} (configured)`
   if (status === 'temporarily_unavailable') {
     return `${name} (temporarily unavailable)`
   }
   if (status === 'rate_limited') return `${name} (rate limit exceeded)`
   if (status === 'quota_exceeded') return `${name} (quota exceeded)`
-  return name
+  if (status === 'not_configured') return `${name} (not configured)`
+  return `${name} (unavailable)`
 }
 
 function App() {
@@ -544,6 +543,12 @@ function App() {
 
     const requestAISelection = providerSelectionSupported
       ? activeAISelection
+        ? {
+            mode: activeAISelection.mode,
+            provider: activeAISelection.provider,
+            ...(selectedModel ? { modelId: selectedModel.id } : {}),
+          }
+        : undefined
       : undefined
     if (providerAvailability && requestAISelection) {
       const selectedProvider =
@@ -553,6 +558,7 @@ function App() {
           getProviderUnavailableMessage(
             requestAISelection.provider,
             selectedProvider?.reason,
+            selectedProvider?.displayName,
           ),
         )
         return false
@@ -792,21 +798,32 @@ function App() {
       ? aiSelection ?? getDefaultAISelection(configuredProvider)
       : getDefaultAISelection(configuredProvider)
     : undefined
-  const activeModelChoices = modelCatalog.filter(
-    (model) =>
-      model.hosting ===
-      (activeAISelection?.mode === 'local' ? 'local' : 'hosted'),
+  const providerModelGroups = getProviderModelGroups(
+    modelCatalog,
+    providerAvailability,
+    activeAISelection?.mode,
+  )
+  const localProviderGroups = getProviderModelGroups(
+    modelCatalog,
+    providerAvailability,
+    'local',
+  )
+  const selectedProviderGroup = providerModelGroups.find(
+    (group) => group.provider === activeAISelection?.provider,
   )
   const ragReadinessWarning = getRagReadinessWarning(
     providerAvailability?.ragEmbedding,
   )
-  const selectedModel =
-    activeModelChoices.find(
-      (model) => model.id === activeAISelection?.modelId,
-    ) ??
-    activeModelChoices.find(
-      (model) => model.provider === activeAISelection?.provider,
-    )
+  const selectedModel = selectedProviderGroup?.models.find(
+    (model) =>
+      selectedProviderGroup.available &&
+      model.available === true &&
+      model.id === activeAISelection?.modelId,
+  )
+  const combinedSelectionValue = getCombinedSelectionValue(
+    activeAISelection,
+    providerModelGroups,
+  )
 
   function updateAISelection(nextSelection) {
     setAISelection(nextSelection)
@@ -848,93 +865,120 @@ function App() {
                   !providerSelectionSupported || !providerAvailability || isChatBusy
                 }
                 onChange={(event) => {
-                  updateAISelection(
-                    event.target.value === 'local'
-                      ? { mode: 'local', provider: 'ollama' }
-                      : {
-                          mode: 'cloud',
-                          provider:
-                            aiSelection?.mode === 'cloud'
-                              ? aiSelection.provider
-                              : configuredProvider === 'openai'
-                                ? 'openai'
-                                : configuredProvider === 'groq'
-                                  ? 'groq'
-                                  : configuredProvider === 'openrouter'
-                                    ? 'openrouter'
-                                  : 'gemini',
-                        },
+                  const mode = event.target.value
+                  const providerGroups = getProviderModelGroups(
+                    modelCatalog,
+                    providerAvailability,
+                    mode,
                   )
+                  const providerGroup =
+                    providerGroups.find(
+                      (group) =>
+                        group.provider === aiSelection?.provider &&
+                        group.available,
+                    ) ??
+                    providerGroups.find((group) => group.available) ??
+                    providerGroups.find(
+                      (group) =>
+                        group.provider ===
+                        (mode === 'local' ? 'ollama' : configuredProvider),
+                    ) ??
+                    providerGroups[0]
+                  const model = providerGroup?.models.find(
+                    (entry) =>
+                      providerGroup.available &&
+                      entry.available === true &&
+                      entry.id === aiSelection?.modelId,
+                  )
+
+                  if (providerGroup) {
+                    updateAISelection({
+                      mode,
+                      provider: providerGroup.provider,
+                      ...(model ? { modelId: model.id } : {}),
+                    })
+                    return
+                  }
+
+                  const defaultSelection = getDefaultAISelection(
+                    mode === 'local'
+                      ? 'ollama'
+                      : configuredProvider === 'ollama'
+                        ? 'gemini'
+                        : configuredProvider,
+                  )
+                  updateAISelection(defaultSelection)
                 }}
                 value={activeAISelection.mode}
               >
                 <option value="cloud">Cloud</option>
                 <option
-                  disabled={!providerAvailability?.ollama?.available}
+                  disabled={
+                    !localProviderGroups.some((group) => group.enabled)
+                  }
                   value="local"
                 >
-                  {providerAvailability?.ollama?.available
-                    ? 'Local'
-                    : `Local (${getProviderUnavailableLabel(
-                        'ollama',
-                        providerAvailability?.ollama?.reason,
-                      )})`}
+                  Local
                 </option>
               </select>
-              {activeAISelection.mode && (
-                <select
-                  aria-label="AI model"
-                  disabled={
-                    !providerSelectionSupported ||
-                    !providerAvailability ||
-                    modelCatalog.length === 0 ||
-                    isChatBusy
+              <select
+                aria-label="AI provider and model"
+                disabled={
+                  !providerSelectionSupported ||
+                  !providerAvailability ||
+                  isChatBusy
+                }
+                onChange={(event) => {
+                  const selection = getAISelectionFromCombinedValue(
+                    event.target.value,
+                    providerModelGroups,
+                    activeAISelection.mode,
+                  )
+                  if (selection) {
+                    updateAISelection(selection)
                   }
-                  onChange={(event) => {
-                    const model = activeModelChoices.find(
-                      (entry) => entry.id === event.target.value,
-                    )
-                    if (!model) {
-                      return
-                    }
-                    updateAISelection({
-                      mode: model.hosting === 'local' ? 'local' : 'cloud',
-                      provider: model.provider,
-                      modelId: model.id,
-                    })
-                  }}
-                  value={selectedModel?.id ?? ''}
-                >
-                  {activeModelChoices.length === 0 && (
-                    <option value="">No models configured</option>
-                  )}
-                  {activeModelChoices.map((model) => {
-                    const pricingLabel =
-                      model.pricing.status === 'verified_zero_cost'
-                        ? ' · free-tier, limits apply'
-                        : model.pricing.status === 'local'
-                          ? ' · local'
-                          : ' · pricing unverified'
-                    const availabilityLabel = model.available
-                      ? ''
-                      : ` (${getProviderUnavailableLabel(
-                          model.provider,
-                          model.reason,
-                        )})`
-                    return (
+                }}
+                value={combinedSelectionValue}
+              >
+                <option value="">Choose provider and model</option>
+                {providerModelGroups.map((group) => (
+                  <optgroup
+                    key={group.provider}
+                    label={getProviderStatusLabel(
+                      {
+                        ...providerAvailability?.[group.provider],
+                        displayName: group.displayName,
+                        id: group.provider,
+                      },
+                      group.status,
+                    )}
+                  >
+                    <option
+                      disabled={!group.available}
+                      value={getCombinedSelectionValue(
+                        { provider: group.provider },
+                        [group],
+                      )}
+                    >
+                      Provider default model
+                    </option>
+                    {group.models.map((model) => (
                       <option
-                        disabled={!model.available || !model.enabled}
                         key={model.id}
+                        disabled={!group.available || model.available !== true}
                         value={model.id}
                       >
-                        {model.name} — {model.provider}
-                        {pricingLabel}
-                        {availabilityLabel}
+                        {getModelOptionLabel(model)}
                       </option>
-                    )
-                  })}
-                </select>
-              )}
+                    ))}
+                    {!group.models.length && (
+                      <option disabled value={`@no-models:${group.provider}`}>
+                        No models configured
+                      </option>
+                    )}
+                  </optgroup>
+                ))}
+              </select>
             </div>
           )}
           {isAuthenticated ? (
@@ -1010,6 +1054,7 @@ function App() {
               {getProviderUnavailableMessage(
                 activeAISelection.provider,
                 providerAvailability[activeAISelection.provider]?.reason,
+                providerAvailability[activeAISelection.provider]?.displayName,
               )}
             </span>
           </div>

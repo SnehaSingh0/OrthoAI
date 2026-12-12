@@ -3,6 +3,7 @@ import { AIProviderError } from './aiProviderError.js'
 import {
   getConfiguredModelId,
   getRegistryCredential,
+  getProviderConfig,
   modelRegistry,
 } from './modelRegistry.js'
 import {
@@ -11,7 +12,7 @@ import {
 } from './conversationFormatter.js'
 import { MAX_OUTPUT_TOKENS } from './generationLimits.js'
 
-export const GROQ_API_BASE_URL = 'https://api.groq.com/openai/v1'
+export const GROQ_API_BASE_URL = getProviderConfig('groq').baseUrl
 export const DEFAULT_GROQ_MODEL = modelRegistry.providers.groq.defaultModelId
 
 const GROQ_MAX_RETRIES = 0

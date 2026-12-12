@@ -3,12 +3,20 @@ import {
   createEmbeddingProvider,
   EmbeddingServiceError,
 } from './embeddingProvider.js'
+import {
+  getProviderConfig,
+  getRegistryCredential,
+} from '../ai/modelRegistry.js'
 
 export const DEFAULT_OPENAI_EMBEDDING_MODEL = 'text-embedding-3-small'
 
 export function createOpenAIEmbeddingProvider({
-  createClient = (apiKey) => new OpenAI({ apiKey }),
-  getApiKey = () => process.env.OPENAI_API_KEY,
+  createClient = (apiKey) =>
+    new OpenAI({
+      apiKey,
+      baseURL: getProviderConfig('openai').baseUrl,
+    }),
+  getApiKey = () => getRegistryCredential('openai'),
   modelName = process.env.OPENAI_EMBEDDING_MODEL?.trim() ||
     DEFAULT_OPENAI_EMBEDDING_MODEL,
 } = {}) {

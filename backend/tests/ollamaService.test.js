@@ -237,6 +237,70 @@ test('discovers and validates installed Ollama model names through loopback only
   ])
 })
 
+test('supports secure AWS-hosted Ollama for model discovery and chat', async () => {
+  const awsEndpoint = 'https://ollama.example.amazonaws.com'
+  const requests = []
+  const fetchImpl = async (url, options) => {
+    requests.push({ url, options })
+    if (url.endsWith('/api/tags')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            models: [
+              { name: 'qwen3:4b' },
+              { name: 'nomic-embed-text:latest' },
+            ],
+          }
+        },
+      }
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { message: { content: 'Synthetic response.' } }
+      },
+    }
+  }
+
+  const modelNames = await getInstalledOllamaModelNames({
+    fetchImpl,
+    getBaseUrl: () => awsEndpoint,
+    getProxySecret: () => proxySecret,
+  })
+  const service = createOllamaService({
+    fetchImpl,
+    getBaseUrl: () => awsEndpoint,
+    getProxySecret: () => proxySecret,
+    getModelName: () => 'qwen3:4b',
+    onGenerationMetrics() {},
+  })
+  const reply = await service('Synthetic test prompt.')
+
+  assert.deepEqual(modelNames, ['qwen3:4b', 'nomic-embed-text:latest'])
+  assert.equal(reply, 'Synthetic response.')
+  assert.deepEqual(
+    requests.map(({ url, options }) => ({
+      url,
+      authorization: options.headers.authorization,
+      redirect: options.redirect,
+    })),
+    [
+      {
+        url: `${awsEndpoint}/api/tags`,
+        authorization: `Bearer ${proxySecret}`,
+        redirect: 'error',
+      },
+      {
+        url: `${awsEndpoint}/api/chat`,
+        authorization: `Bearer ${proxySecret}`,
+        redirect: 'error',
+      },
+    ],
+  )
+})
+
 test('sends local Ollama chat requests with system instructions, history, and retrieved context', async () => {
   let request
   const service = createOllamaService({

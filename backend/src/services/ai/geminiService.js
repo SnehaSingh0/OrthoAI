@@ -2,6 +2,7 @@ import { GoogleGenAI } from '@google/genai'
 import { AIProviderError } from './aiProviderError.js'
 import {
   getConfiguredModelId,
+  getProviderConfig,
   getRegistryCredential,
 } from './modelRegistry.js'
 import {
@@ -395,6 +396,7 @@ export function createGeminiService({
 
     return {
       httpOptions: {
+        baseUrl: getProviderConfig('gemini').baseUrl,
         fetch: createRetryingFetch(fetchImpl, signal, sleep, onRetry),
         timeout: timeoutMs,
         retryOptions: { attempts: 1 },

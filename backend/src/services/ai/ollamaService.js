@@ -1,18 +1,19 @@
 import { AIProviderError } from './aiProviderError.js'
-import { getConfiguredModelId } from './modelRegistry.js'
+import {
+  getConfiguredModelId,
+  getProviderConfig,
+} from './modelRegistry.js'
 import { buildConversationMessages } from './conversationFormatter.js'
 import { OLLAMA_SYSTEM_INSTRUCTION } from './systemInstruction.js'
 import { MAX_OUTPUT_TOKENS } from './generationLimits.js'
 import { getConfiguredOllamaEmbeddingModel } from '../rag/ollamaEmbeddingProvider.js'
+import {
+  createOllamaRequest as createSecureOllamaRequest,
+} from './ollamaConnection.js'
 
-const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434'
+const DEFAULT_OLLAMA_BASE_URL = getProviderConfig('ollama').baseUrl
 const DEFAULT_OLLAMA_TIMEOUT_MS = 120000
 const DEFAULT_OLLAMA_MAX_OUTPUT_TOKENS = 256
-const OLLAMA_PROXY_SECRET_PATTERN = /^[A-Fa-f0-9]{64}$/
-const QUICK_TUNNEL_HOST_PATTERN =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$/
-const NGROK_FREE_TUNNEL_HOST_PATTERN =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ngrok-free\.dev$/
 
 export class OllamaServiceError extends AIProviderError {
   constructor(message, code, options = {}) {
@@ -28,83 +29,18 @@ export function getConfiguredOllamaModel() {
   return getConfiguredModelId('ollama') ?? ''
 }
 
-function getOllamaConnection(baseUrl) {
-  let url
+function createOllamaRequest(baseUrl, path, getProxySecret, options) {
   try {
-    url = new URL(baseUrl)
+    return createSecureOllamaRequest(baseUrl, path, getProxySecret, options)
   } catch (error) {
-    throw new OllamaServiceError(
-      'Ollama configuration is invalid.',
-      'OLLAMA_CONFIGURATION_INVALID',
-      { cause: error },
-    )
-  }
-
-  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  const isLoopback = ['localhost', '127.0.0.1', '::1'].includes(hostname)
-  const isQuickTunnel = QUICK_TUNNEL_HOST_PATTERN.test(hostname)
-  const isNgrokFreeTunnel = NGROK_FREE_TUNNEL_HOST_PATTERN.test(hostname)
-  const hasCredentials = Boolean(url.username || url.password)
-  if (isLoopback) {
-    if (!['http:', 'https:'].includes(url.protocol) || hasCredentials) {
+    if (error?.code === 'OLLAMA_CONFIGURATION_INVALID') {
       throw new OllamaServiceError(
         'Ollama configuration is invalid.',
         'OLLAMA_CONFIGURATION_INVALID',
+        { cause: error },
       )
     }
-    return { origin: url.origin, isRemote: false }
-  }
-
-  if (
-    !(isQuickTunnel || isNgrokFreeTunnel) ||
-    url.protocol !== 'https:' ||
-    hasCredentials ||
-    url.port ||
-    !['', '/'].includes(url.pathname) ||
-    url.search ||
-    url.hash ||
-    ![url.origin, `${url.origin}/`].includes(baseUrl)
-  ) {
-    throw new OllamaServiceError(
-      'Ollama must use a loopback URL or an HTTPS Cloudflare Quick Tunnel or ngrok free tunnel URL.',
-      'OLLAMA_CONFIGURATION_INVALID',
-    )
-  }
-
-  return { origin: url.origin, isRemote: true }
-}
-
-function createOllamaRequest(
-  baseUrl,
-  path,
-  getProxySecret,
-  options,
-) {
-  const connection = getOllamaConnection(baseUrl)
-  const headers = { ...options.headers }
-
-  if (connection.isRemote) {
-    const secret =
-      typeof getProxySecret === 'function' ? getProxySecret() : ''
-    if (
-      typeof secret !== 'string' ||
-      !OLLAMA_PROXY_SECRET_PATTERN.test(secret.trim())
-    ) {
-      throw new OllamaServiceError(
-        'Ollama proxy authentication is not configured.',
-        'OLLAMA_CONFIGURATION_INVALID',
-      )
-    }
-    headers.authorization = `Bearer ${secret.trim()}`
-  }
-
-  return {
-    url: `${connection.origin}${path}`,
-    options: {
-      ...options,
-      headers,
-      ...(connection.isRemote ? { redirect: 'error' } : {}),
-    },
+    throw error
   }
 }
 
@@ -554,7 +490,7 @@ export function createOllamaService({
         })
         if (isMissingModel(response.status, providerMessage)) {
           throw new OllamaServiceError(
-            'The configured Ollama model is not available locally.',
+            'The configured Ollama model is not available on the configured service.',
             'OLLAMA_MODEL_NOT_FOUND',
             { diagnostics },
           )
@@ -733,7 +669,7 @@ export function createOllamaService({
         })
         if (isMissingModel(response.status, providerMessage)) {
           throw new OllamaServiceError(
-            'The configured Ollama model is not available locally.',
+            'The configured Ollama model is not available on the configured service.',
             'OLLAMA_MODEL_NOT_FOUND',
             { diagnostics },
           )
@@ -940,7 +876,7 @@ export function createOllamaService({
         })
         if (isMissingModel(response.status, providerMessage)) {
           throw new OllamaServiceError(
-            'The configured Ollama model is not available locally.',
+            'The configured Ollama model is not available on the configured service.',
             'OLLAMA_MODEL_NOT_FOUND',
             { diagnostics },
           )

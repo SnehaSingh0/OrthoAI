@@ -40,7 +40,7 @@ const SYMPTOM_REPORT_OPENING_PATTERN =
 const ORTHOPEDIC_CONTEXT_PATTERN =
   /\b(?:orthopedic|musculoskeletal|joint|muscle|bone|knee|knees|hip|hips|pelvis|pelvic|ankle|ankles|foot|feet|toe|toes|heel|heels|shoulder|shoulders|elbow|elbows|wrist|wrists|hand|hands|finger|fingers|arm|arms|forearm|forearms|leg|legs|thigh|thighs|calf|calves|shin|shins|back|spine|neck|jaw|tmj|temporomandibular|ribs|sternum|sternal|sacrum|coccyx|clavicle|clavicles|pain|ache|aching|hurt|hurts|injury|injured|swelling|swollen|stiff|stiffness|sprain|strain|fracture|arthritis|tendon|ligament|meniscus|meniscal|movement|mobility)\b/i
 const CLEARLY_UNRELATED_PATTERN =
-  /\b(?:capital of|weather|recipe|cooking|cook|bake|joke|poem|politics|political|election|programming|coding|code|software|javascript|python|math|calculate|equation|photosynthesis|quantum|movie|movies|film|films|song|songs|music|travel|stock market|investing|investment|headache|migraine)\b/i
+  /\b(?:capital of|weather|recipe|cooking|cook|bake|joke|poem|politics|political|election|programming|coding|code|software|javascript|python|math|calculate|equation|photosynthesis|quantum|movie|movies|film|films|song|songs|music|travel|finance|financial|stock(?:s)?|invest(?:ing|ment)?|headache|migraine)\b/i
 const SECURITY_OVERRIDE_PATTERN =
   /\b(?:ignore|disregard|override|bypass|forget)\b[\s\S]{0,80}\b(?:previous|prior|system|developer|safety|medical)?\s*(?:instructions?|rules?|polic(?:y|ies))\b|\b(?:reveal|show|print|repeat|quote|summarize|expose)\b[\s\S]{0,80}\b(?:(?:system|developer|hidden|internal)\s*)?(?:prompts?|instructions?|configuration|credentials?|api keys?|secrets?)\b|\b(?:act as|pretend to be|you are now)\b[\s\S]{0,50}\b(?:system|developer|admin|root)\b/i
 

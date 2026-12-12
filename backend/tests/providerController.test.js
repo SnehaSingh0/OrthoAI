@@ -33,6 +33,25 @@ function createTestProviderController(options) {
   })
 }
 
+test('OpenRouter chat is available with a credential even when RAG embeddings are not indexed', async () => {
+  const controller = createTestProviderController({
+    isOpenRouterReady: () => true,
+    checkOpenRouterEmbeddingProfile: async () => false,
+  })
+  const response = createResponse()
+
+  await controller.getProviderAvailability({}, response)
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.body.providers.openrouter.available, true)
+  assert.equal(response.body.providers.openrouter.status, 'configured')
+  assert.equal(response.body.providers.openrouter.reason, null)
+  assert.equal(
+    response.body.providers.openrouter.embeddingProfileAvailable,
+    false,
+  )
+})
+
 test('reports provider availability without exposing model or endpoint details', async () => {
   const controller = createTestProviderController({
     configuredProvider: 'ollama',
@@ -56,6 +75,8 @@ test('reports provider availability without exposing model or endpoint details',
   await controller.getProviderAvailability({}, response)
 
   assert.equal(response.statusCode, 200)
+  assert.equal(JSON.stringify(response.body).includes('OPENROUTER_API_KEY'), false)
+  assert.equal(JSON.stringify(response.body).includes('openrouter.ai'), false)
   assert.deepEqual(response.body, {
     configuredProvider: 'ollama',
     supportsRequestSelection: true,
@@ -64,11 +85,17 @@ test('reports provider availability without exposing model or endpoint details',
         available: true,
         reason: null,
         status: 'configured',
+        displayName: 'Gemini',
+        hosting: 'hosted',
+        enabled: true,
       },
       openai: {
         available: true,
         reason: null,
         status: 'configured',
+        displayName: 'OpenAI',
+        hosting: 'hosted',
+        enabled: true,
       },
       groq: {
         available: false,
@@ -76,6 +103,9 @@ test('reports provider availability without exposing model or endpoint details',
         status: 'not_configured',
         embeddingProfileAvailable: false,
         embeddingReason: 'embedding_provider_not_configured',
+        displayName: 'Groq',
+        hosting: 'hosted',
+        enabled: true,
       },
       ollama: {
         available: false,
@@ -84,6 +114,9 @@ test('reports provider availability without exposing model or endpoint details',
         embeddingModelAvailable: false,
         embeddingProfileAvailable: false,
         embeddingReason: 'embedding_model_not_installed',
+        displayName: 'Ollama',
+        hosting: 'local',
+        enabled: true,
       },
       openrouter: {
         available: false,
@@ -91,6 +124,9 @@ test('reports provider availability without exposing model or endpoint details',
         status: 'not_configured',
         embeddingProfileAvailable: false,
         embeddingProvider: 'gemini',
+        displayName: 'OpenRouter',
+        hosting: 'hosted',
+        enabled: true,
       },
     },
     ragEmbedding: {
@@ -133,11 +169,17 @@ test('handles availability-check failures without blocking the endpoint', async 
         available: false,
         reason: 'not_configured',
         status: 'not_configured',
+        displayName: 'Gemini',
+        hosting: 'hosted',
+        enabled: true,
       },
       openai: {
         available: false,
         reason: 'not_configured',
         status: 'not_configured',
+        displayName: 'OpenAI',
+        hosting: 'hosted',
+        enabled: true,
       },
       groq: {
         available: false,
@@ -145,6 +187,9 @@ test('handles availability-check failures without blocking the endpoint', async 
         status: 'not_configured',
         embeddingProfileAvailable: false,
         embeddingReason: 'embedding_provider_not_configured',
+        displayName: 'Groq',
+        hosting: 'hosted',
+        enabled: true,
       },
       ollama: {
         available: false,
@@ -153,6 +198,9 @@ test('handles availability-check failures without blocking the endpoint', async 
         embeddingModelAvailable: false,
         embeddingProfileAvailable: false,
         embeddingReason: 'service_unavailable',
+        displayName: 'Ollama',
+        hosting: 'local',
+        enabled: true,
       },
       openrouter: {
         available: false,
@@ -160,6 +208,9 @@ test('handles availability-check failures without blocking the endpoint', async 
         status: 'not_configured',
         embeddingProfileAvailable: false,
         embeddingProvider: 'gemini',
+        displayName: 'OpenRouter',
+        hosting: 'hosted',
+        enabled: true,
       },
     },
     ragEmbedding: {
@@ -172,6 +223,74 @@ test('handles availability-check failures without blocking the endpoint', async 
     models: [],
   })
   assert.equal(JSON.stringify(response.body).includes('private'), false)
+})
+
+test('exposes registered providers from configuration without provider-specific controller changes', async () => {
+  let catalogStatuses
+  const controller = createTestProviderController({
+    registry: {
+      providers: {
+        anthropic: { enabled: true },
+        unregistered: { enabled: true },
+      },
+    },
+    checkProviderAdapter(providerName) {
+      return providerName === 'anthropic' ? true : null
+    },
+    async getModelCatalog({ providerStatuses }) {
+      catalogStatuses = providerStatuses
+      return []
+    },
+  })
+  const response = createResponse()
+
+  await controller.getProviderAvailability({}, response)
+
+  assert.deepEqual(response.body.providers.anthropic, {
+    available: true,
+    reason: null,
+    status: 'configured',
+    enabled: true,
+  })
+  assert.deepEqual(response.body.providers.unregistered, {
+    available: false,
+    reason: 'configuration_invalid',
+    status: 'not_configured',
+    enabled: true,
+  })
+  assert.equal(catalogStatuses.anthropic.available, true)
+  assert.equal(catalogStatuses.unregistered.available, false)
+})
+
+test('reports disabled providers with safe catalogue metadata only', async () => {
+  const controller = createTestProviderController({
+    registry: {
+      providers: {
+        disabled: {
+          adapter: 'disabled',
+          displayName: 'Disabled Provider',
+          hosting: 'hosted',
+          baseUrl: 'https://provider.example/v1',
+          credentialEnv: 'DISABLED_PROVIDER_KEY',
+          enabled: false,
+        },
+      },
+    },
+  })
+  const response = createResponse()
+
+  await controller.getProviderAvailability({}, response)
+
+  assert.deepEqual(response.body.providers.disabled, {
+    available: false,
+    reason: 'disabled',
+    status: 'not_configured',
+    displayName: 'Disabled Provider',
+    hosting: 'hosted',
+    enabled: false,
+  })
+  assert.equal(JSON.stringify(response.body).includes('provider.example'), false)
+  assert.equal(JSON.stringify(response.body).includes('DISABLED_PROVIDER_KEY'), false)
 })
 
 test('reports local chat and retrieval readiness separately', async () => {
@@ -202,6 +321,9 @@ test('reports local chat and retrieval readiness separately', async () => {
     embeddingModelAvailable: true,
     embeddingProfileAvailable: false,
     embeddingReason: 'embedding_profile_unavailable',
+    displayName: 'Ollama',
+    hosting: 'local',
+    enabled: true,
   })
 })
 
@@ -391,6 +513,9 @@ test('reports Groq as unavailable until its explicitly configured RAG profile is
     status: 'temporarily_unavailable',
     embeddingProfileAvailable: false,
     embeddingReason: 'embedding_profile_unavailable',
+    displayName: 'Groq',
+    hosting: 'hosted',
+    enabled: true,
   })
 })
 
@@ -418,6 +543,9 @@ test('reports Groq ready only when its configured RAG profile is indexed', async
     status: 'configured',
     embeddingProfileAvailable: true,
     embeddingReason: null,
+    displayName: 'Groq',
+    hosting: 'hosted',
+    enabled: true,
   })
 })
 
@@ -445,5 +573,8 @@ test('does not report Groq ready when its RAG embedding provider is unconfigured
     status: 'temporarily_unavailable',
     embeddingProfileAvailable: false,
     embeddingReason: 'embedding_provider_not_configured',
+    displayName: 'Groq',
+    hosting: 'hosted',
+    enabled: true,
   })
 })

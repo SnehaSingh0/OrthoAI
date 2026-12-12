@@ -73,8 +73,8 @@ export function getConfiguredOpenRouterModel(environment = process.env) {
   return model
 }
 
-export function isOpenRouterConfigured() {
-  return Boolean(getRegistryCredential('openrouter'))
+export function isOpenRouterConfigured(environment = process.env) {
+  return Boolean(getRegistryCredential('openrouter', environment))
 }
 
 function mapOpenRouterError(error) {
@@ -104,10 +104,10 @@ function mapOpenRouterError(error) {
 }
 
 export function createOpenRouterService({
-  createClient = (apiKey, timeout, maxRetries) =>
+  createClient = (apiKey, timeout, maxRetries, baseURL) =>
     new OpenAI({
       apiKey,
-      baseURL: openRouterConfig.baseUrl,
+      baseURL,
       timeout,
       maxRetries,
     }),
@@ -121,6 +121,7 @@ export function createOpenRouterService({
 
   const service = createOpenAIService({
     createClient,
+    baseURL: openRouterConfig.baseUrl,
     getApiKey,
     getModelName,
     timeoutMs,
